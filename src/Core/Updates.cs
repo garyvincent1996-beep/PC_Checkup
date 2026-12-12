@@ -122,9 +122,14 @@ namespace PCCheckup.Core
         /// <summary>Tell the person when something new appears, then remind them weekly.</summary>
         public static bool ShouldNotify(IList<UpdateInfo> updates, AppState state, DateTime nowUtc)
         {
+            return ShouldNotify(updates, state, nowUtc, RemindEvery);
+        }
+
+        public static bool ShouldNotify(IList<UpdateInfo> updates, AppState state, DateTime nowUtc, TimeSpan remindEvery)
+        {
             if (updates.Count == 0) return false;
             if (Fingerprint(updates) != state.LastUpdateIds) return true;
-            return state.LastUpdateToastUtc == null || nowUtc - state.LastUpdateToastUtc.Value >= RemindEvery;
+            return state.LastUpdateToastUtc == null || nowUtc - state.LastUpdateToastUtc.Value >= remindEvery;
         }
 
         public static UpdateMessage Describe(IList<UpdateInfo> updates)

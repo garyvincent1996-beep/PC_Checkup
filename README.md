@@ -1,5 +1,7 @@
 # PC Checkup
 
+**Version 0.5.0 Personal**
+
 A quiet Windows tray app for people who have never heard of the Event Viewer. It checks the
 Windows event logs one minute after sign-in and then every hour. It says nothing unless it
 finds a known, serious problem. Then it explains the problem in plain English and recommends
@@ -9,11 +11,11 @@ one action. It never changes anything without asking.
 
 | Command | What it does |
 | --- | --- |
-| `dist\PCCheckup.exe /demo` | Practice mode with example problems. Changes nothing, and is a safe way to see the Windows permission prompt. |
-| `dist\PCCheckup.exe` | Asks whether to install, then runs by the clock. |
+| `dist\PCCheckup-Personal.exe /demo` | Practice mode with example problems. Changes nothing, and is a safe way to see the Windows permission prompt. |
+| `dist\PCCheckup-Personal.exe` | Asks whether to install, then runs by the clock. |
 | `PCCheckup.exe /demo-notifications` (run the installed copy) | Sends example notifications labeled "Example:". Changes nothing. |
-| `dist\PCCheckup.exe /demo-survey` | Previews the install survey. Answers are discarded. |
-| Settings > Apps > PC Checkup > Uninstall | Removes the app, its data, and its startup entry. |
+| `dist\PCCheckup-Personal.exe /demo-survey` | Previews the install survey. Answers are discarded. |
+| Settings > Apps > PC Checkup Personal > Uninstall | Removes the app, its data, and its startup entry. |
 
 ## Build
 
@@ -21,18 +23,29 @@ one action. It never changes anything without asking.
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-This needs only the C# compiler included with Windows. Output is `dist\PCCheckup.exe`, a single
-file to share. It needs .NET Framework 4.6.1 or newer, which Windows 10 and 11 normally include.
+This builds `dist\PCCheckup-Personal.exe` and runs its tests.
 
-Test tools (`build\PCCheckup.Tests.exe`):
+| Folder | What's in it |
+| --- | --- |
+| `src/Core`, `src/App` | The app. Most changes belong here. |
+| `src/Personal` | The personal edition's label and settings |
+| `survey-server` | The small web service that receives survey answers. Not part of the program. |
+
+The version is set in `src/Core/AppInfo.cs` and `app.manifest`. A test checks that they match. The version and
+edition are shown in the tray menu, in Settings > Apps, and in the file's Properties > Details.
+
+This needs only the C# compiler included with Windows. The program is a single file to share. It needs .NET Framework 4.6.1 or newer, which Windows 10 and 11 normally include.
+
+Test tools (`build\PCCheckup.Tests-Personal.exe`):
 
 - no arguments: run all tests
 - `--scan`: list what a scan finds on this PC, without alerting
-- `--render <folder>`: save a picture of every screen
+- `--render <folder>`: save a picture of every screen, plus `dark-*` pictures of the main screens in the dark look
 - `--popup`: drive the real tray app through its notification and window flows, using temporary
   state and fake notifications
 - `--updates`: run a real update search and list what would be reported
 - `--center`: count this app's notifications in the notification center
+- `--test-survey-send <url>`: send one example answer to a survey server, to check that it works
 
 ## How it behaves
 
@@ -65,6 +78,16 @@ Test tools (`build\PCCheckup.Tests.exe`):
   pending updates, then free up memory, then clear drive space, then a general restart. It repeats at
   most daily, replaces its old notification, and clears after a restart. The Restart button only opens
   a confirmation screen. Sleep and, with Fast Startup on, "Shut down" don't reset the clock.
+- **Appearance:** light, dark, or "Match Windows" (the default, which follows Windows' app mode and changes
+  with it). Choose it under Appearance in the tray menu. Open windows change straight away, including the title bar
+  and scrollbars. High contrast mode always uses the system's own colors. A test checks that every text color in
+  both looks meets WCAG AA contrast (4.5 to 1).
+- **New versions:** the app looks for a new version of itself 10 minutes after startup, then daily, or when someone
+  chooses "Check for a new version" in the tray menu. It sends a notification once per version, then weekly. Nothing
+  is downloaded until the person chooses "Update now". Then the app downloads the new version, checks it, replaces
+  itself, and comes back. Settings, history, and survey answers are kept, and the survey isn't shown again.
+- **Update safety:** each release is signed with a private key that isn't on GitHub. The app refuses anything that
+  isn't signed with it, was changed, is for the other edition, or is older than what's installed.
 - **Notification style:** a blue "i", no alarm or urgent modes, and no warning words. Only drive,
   hardware, and known problems play the gentle default sound. A test checks the wording.
 - **Double-checks:** a stopped service must still be stopped, a full drive must still be full, and
@@ -73,18 +96,39 @@ Test tools (`build\PCCheckup.Tests.exe`):
   can bring the problem back. After a failed fix, it reminds again the next day and suggests getting help.
 - **Admin rights:** the app runs with normal rights. Each repair starts a separate process through
   the Windows permission prompt, and that process accepts only a fixed list of actions.
-- **Install survey:** after a normal first install, an optional 3-question survey asks about age range,
+- **Install survey (Personal only):** after a normal first install, an optional 3-question survey asks about age range,
   computer experience, and usual use. It never appears for upgrades or silent installs, and it isn't
   repeated once answered or skipped. The answers are saved in `survey.json` and do not affect how the
   app behaves.
-- **Sending survey answers:** off until `Survey.Endpoint` in `src/Core/Survey.cs` is set to an `https://`
-  address. Until then, the survey says answers stay on the computer. Once set, the survey says they'll be
-  sent, and finished answers are POSTed once as JSON (`age`, `experience`, `use`, `appVersion`), retrying
+- **Sending survey answers:** answers go to `Survey.Endpoint` in `src/Core/Survey.cs`, and the survey says so. If it's
+  empty, nothing is sent and the survey says answers stay on the computer. Finished answers are POSTed once as JSON (`age`, `experience`, `use`, `appVersion`), retrying
   on later checks if offline, up to 20 tries. Any 2xx reply counts as received. There is no ID, so
-  answers can't be linked to a person, and a reinstall counts as a new response.
+  answers can't be linked to a person, and a reinstall counts as a new response. Answers are never sent if the
+  person chose "Under 18", or if they answered when the survey said answers stay on the computer. The server is
+  in [`survey-server/`](survey-server/README.md). It stores the choices, the app version, and the day.
 - **Privacy:** the only network use is the Windows Update search, which goes through Windows itself to
-  Microsoft, and survey answers if sending is turned on. Data stays in `%LOCALAPPDATA%\PCCheckup`. The activity log contains no event text. Recent
+  Microsoft, the daily look for a new version on GitHub, and finished survey answers. The new version
+  check sends nothing about the person or computer, but like any web request it shows GitHub the IP address.
+  Data stays in `%LOCALAPPDATA%\PCCheckup`. The activity log contains no event text. Recent
   notes can include program and service names. Reports are saved only when the person asks.
+
+## Releasing a new version
+
+1. Raise the version in `src/Core/AppInfo.cs` and `app.manifest`.
+2. Commit and push to `main`.
+3. Run this. It builds, tests, and signs the program, and puts it on GitHub as a release:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File release.ps1 -Notes "What's new, in plain words." -Publish
+   ```
+   Leave out `-Publish` to prepare everything in `release\` without publishing.
+
+Installed copies find it within a day. People see the `-Notes` text under "What's new".
+
+**The signing key** is `%USERPROFILE%\.pccheckup-signing\update-key.xml`. Keep a private backup, and never add it to
+this repo. If it's lost, installed copies can't be updated, and everyone has to run a new `.exe` by hand. If someone
+else gets it, they could sign a fake update.
+
+Versions before 0.5.0 can't update themselves, so they need 0.5.0 installed by hand once.
 
 ## Adding a rule
 
@@ -94,15 +138,12 @@ contain surprises: Microsoft Store app updates, for example, are logged as Windo
 
 ## Before a public release
 
-- [ ] Buy a code-signing certificate and sign `PCCheckup.exe`. Without it, Windows shows SmartScreen
+- [ ] Buy a code-signing certificate and sign the program. Without it, Windows shows SmartScreen
       warnings and "Unknown publisher" on every permission prompt.
-- [ ] Set the publisher name in `Installer.cs`, and the version in `Program.cs` and `app.manifest`.
+- [ ] Set the publisher name in `Installer.cs`, and the version in `AppInfo.cs` and `app.manifest`.
 - [ ] Test on Windows 10, on a standard (non-admin) account, and at high display scaling.
 - [ ] Have someone confirm the event IDs and wording against a real failure for each rule.
 - [ ] Add translations. All wording is English, in `Rules.cs` and `Fixes.cs`.
-- [ ] Add a way to deliver updates. Today, a new version means running the new `.exe`.
 - [ ] Add a privacy statement and a support contact.
-- [ ] Set up a server to receive survey answers, set `Survey.Endpoint`, and avoid storing IP addresses
-      with the answers. Any web request reveals an IP address to the server.
-- [ ] Get privacy advice on the survey. Age data and the "Under 18" choice may bring legal duties,
-      such as GDPR in Europe and children's privacy rules. Link the privacy statement from the survey.
+- [ ] Get privacy advice on the survey. Age data may bring legal duties, such as GDPR in Europe. "Under 18"
+      answers are never sent. Link the privacy statement from the survey.

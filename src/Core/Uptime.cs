@@ -50,8 +50,13 @@ namespace PCCheckup.Core
 
         public static bool IsDue(UsageSnapshot usage, AppState state, DateTime nowUtc)
         {
-            if (usage.Uptime <= Threshold) return false;
-            return state.LastUptimeToastUtc == null || nowUtc - state.LastUptimeToastUtc.Value >= RemindEvery;
+            return IsDue(usage, state, nowUtc, Threshold, RemindEvery);
+        }
+
+        public static bool IsDue(UsageSnapshot usage, AppState state, DateTime nowUtc, TimeSpan threshold, TimeSpan remindEvery)
+        {
+            if (usage.Uptime <= threshold) return false;
+            return state.LastUptimeToastUtc == null || nowUtc - state.LastUptimeToastUtc.Value >= remindEvery;
         }
 
         /// <summary>Picks the one action most likely to help, based on how the computer is being used.</summary>

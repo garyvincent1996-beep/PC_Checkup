@@ -13,7 +13,7 @@ namespace PCCheckup.App
 {
     public enum FixOutcome { Done, Opened, Declined, Problems, Failed }
 
-    public enum StartupAction { Background, OpenWindow, Notes, Restart }
+    public enum StartupAction { Background, OpenWindow, Notes, Restart, Update }
 
     public static class FixRunner
     {
@@ -109,11 +109,12 @@ namespace PCCheckup.App
     }
 
     /// <summary>Runs quietly by the clock. It speaks up only through notifications and never opens a window by itself.</summary>
-    public sealed class TrayApp : ApplicationContext, IAppHost
+    public sealed partial class TrayApp : ApplicationContext, IAppHost
     {
         public const string ShowEventName = "Local\\PCCheckup.Show";
         public const string NotesEventName = "Local\\PCCheckup.Notes";
         public const string RestartEventName = "Local\\PCCheckup.Restart";
+        public const string UpdateEventName = "Local\\PCCheckup.Update";
         public const string ExitEventName = "Local\\PCCheckup.Exit";
 
         /// <summary>Serious problems get a daily reminder until they're dealt with, so they don't just fade away.</summary>
@@ -134,6 +135,7 @@ namespace PCCheckup.App
         private readonly EventWaitHandle _showSignal;
         private readonly EventWaitHandle _notesSignal;
         private readonly EventWaitHandle _restartSignal;
+        private readonly EventWaitHandle _updateSignal;
         private readonly EventWaitHandle _exitSignal;
 
         private List<Issue> _issues = new List<Issue>();
@@ -141,19 +143,32 @@ namespace PCCheckup.App
         private MainForm _window;
         private bool _scanning;
         private bool _searchingUpdates;
+        private bool _checkingAppUpdate;
         private bool _scanOk = true;
         private bool _securityReadable = true;
 
-        public TrayApp(StartupAction startup, StateStore store = null, INotifier notifier = null)
+        private NotePolicy _policy = NotePolicy.Default;
+        private EventHandler _themeChanged;
+
+        // Filled in by src/Enterprise/TrayApp.Enterprise.cs. The personal version has no code behind these.
+        partial void ConnectOrganization(IOrganizationLink link, bool isRealRun);
+        partial void AddOrganizationMenu(ContextMenuStrip menu);
+        partial void SyncOrganizationIfDue();
+        partial void SendReportIfDue(ScanResult result);
+
+        public TrayApp(StartupAction startup, StateStore store = null, INotifier notifier = null, IOrganizationLink organization = null)
         {
             _store = store ?? StateStore.OpenDefault();
             _notifier = notifier ?? new WindowsNotifier();
+            Theme.Choice = Theme.Parse(_store.State.Theme);
+            Theme.WatchWindows();
             if (notifier == null)
             {
                 WindowsNotifier.Register(Application.ExecutablePath);
                 if (Installer.IsRunningFromInstallDir) Installer.CreateShortcut();
                 _watcher = new LiveWatcher(() => _live.ErrorLogged(DateTime.UtcNow));
             }
+            ConnectOrganization(organization, notifier == null);
 
             // Errors count from the moment the app first runs, so old history is never brought up.
             if (_store.State.NotesBaselineUtc == null)
@@ -165,23 +180,34 @@ namespace PCCheckup.App
             _showSignal = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
             _notesSignal = new EventWaitHandle(false, EventResetMode.AutoReset, NotesEventName);
             _restartSignal = new EventWaitHandle(false, EventResetMode.AutoReset, RestartEventName);
+            _updateSignal = new EventWaitHandle(false, EventResetMode.AutoReset, UpdateEventName);
             _exitSignal = new EventWaitHandle(false, EventResetMode.AutoReset, ExitEventName);
 
             var menu = new ContextMenuStrip();
+            AddOrganizationMenu(menu);
             menu.Items.Add("Open PC Checkup", null, delegate { OpenWindow(); });
             menu.Items.Add("Recent notes", null, delegate { OpenNotes(); });
             menu.Items.Add("Check now", null, delegate { StartScan(); });
+            var newVersion = new ToolStripMenuItem("Check for a new version", null, delegate { OpenAppUpdate(); });
+            menu.Items.Add(newVersion);
             _restoreAlerts = new ToolStripMenuItem("Turn hidden alerts back on", null, delegate { RestoreAlerts(); });
             menu.Items.Add(_restoreAlerts);
             _securityLog = new ToolStripMenuItem("Also check the Security log...", null, delegate { AskForSecurityLog(); });
             menu.Items.Add(_securityLog);
+            menu.Items.Add(BuildAppearanceMenu());
             menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(new ToolStripMenuItem(AppInfo.Label) { Enabled = false });
             menu.Items.Add("Close PC Checkup", null, delegate { ConfirmExit(); });
             menu.Opening += delegate
             {
                 _restoreAlerts.Enabled = _store.State.Issues.Any(i => i.Ignored);
                 _securityLog.Visible = !_securityReadable;
+                newVersion.Visible = _policy.AppUpdates;
             };
+
+            Theme.StyleMenu(menu, Theme.Current);
+            _themeChanged = delegate { if (!menu.IsDisposed) Theme.StyleMenu(menu, Theme.Current); };
+            Theme.Changed += _themeChanged;
 
             _tray = new NotifyIcon { Icon = Icons.Good, Text = "PC Checkup", ContextMenuStrip = menu, Visible = true };
             _tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) OpenWindow(); };
@@ -190,6 +216,7 @@ namespace PCCheckup.App
             _tick.Tick += delegate { OnTick(); };
             _tick.Start();
 
+            SayHowUpdateWent();
             if (startup != StartupAction.Background) RunAction(startup);
             Log.Write("Started");
         }
@@ -201,6 +228,7 @@ namespace PCCheckup.App
                 case StartupAction.OpenWindow: OpenWindow(); break;
                 case StartupAction.Notes: OpenNotes(); break;
                 case StartupAction.Restart: OpenRestartOffer(); break;
+                case StartupAction.Update: OpenAppUpdate(); break;
             }
         }
 
@@ -210,8 +238,27 @@ namespace PCCheckup.App
             if (_showSignal.WaitOne(0)) OpenWindow();
             if (_notesSignal.WaitOne(0)) OpenNotes();
             if (_restartSignal.WaitOne(0)) OpenRestartOffer();
+            if (_updateSignal.WaitOne(0)) OpenAppUpdate();
             if (_schedule.IsDue(DateTime.UtcNow) || _live.IsDue(DateTime.UtcNow)) StartScan();
             if (!_searchingUpdates && UpdatePolicy.IsCheckDue(_store.State, _startedUtc, DateTime.UtcNow)) StartUpdateSearch();
+            if (_policy.AppUpdates && !_checkingAppUpdate && AppUpdateSchedule.IsCheckDue(_store.State, _startedUtc, DateTime.UtcNow)) LookForAppUpdate();
+            SyncOrganizationIfDue();
+        }
+
+        internal NotePolicy Policy { get { return _policy; } }
+
+        /// <summary>
+        /// Every notification goes through here. In the IT team's quiet hours it goes to the
+        /// notification center silently instead of popping up.
+        /// </summary>
+        private bool Show(ToastRequest request)
+        {
+            if (_policy.IsQuietTime(DateTime.Now))
+            {
+                request.CenterOnly = true;
+                request.PlaySound = false;
+            }
+            return _notifier.Show(request);
         }
 
         // ----- Hourly check -----
@@ -228,7 +275,8 @@ namespace PCCheckup.App
                 var snapshot = StateStore.Clone(_store.State);
                 var result = await Task.Run(() => ScanInBackground(snapshot, now));
                 Apply(result);
-                SendSurveyIfPending();
+                SendReportIfDue(result);
+                if (Edition.HasSurvey) SendSurveyIfPending();
             }
             catch (Exception ex)
             {
@@ -282,10 +330,10 @@ namespace PCCheckup.App
             foreach (var issue in _issues.Where(i => !i.IsSnoozed))
             {
                 var saved = _store.State.GetOrAdd(issue.Key);
-                var remindAfter = issue.Rule.Severity == Severity.Important ? RemindImportant : RemindNotice;
+                var remindAfter = issue.Rule.Severity == Severity.Important ? _policy.RemindImportant : _policy.RemindNotice;
                 if (saved.NotifiedUtc != null && !NoteEngine.HappenedAgain(issue, saved) && nowUtc - saved.NotifiedUtc.Value < remindAfter) continue;
                 // If this can't be shown, it's tried again at the next check. The tray icon still shows the problem.
-                if (_notifier.Show(ToastText.ForIssue(issue)))
+                if (Show(ToastText.ForIssue(issue)))
                     saved.NotifiedUtc = issue.LastUtc > nowUtc ? NoteEngine.SavedTime(issue.LastUtc) : nowUtc;
             }
         }
@@ -294,9 +342,9 @@ namespace PCCheckup.App
         {
             bool more;
             bool allShown = true;
-            foreach (var note in NoteEngine.Pick(result.ErrorGroups, _issues, _store.State, out more))
+            foreach (var note in NoteEngine.Pick(result.ErrorGroups, _issues, _store.State, _policy, result.TimeUtc, out more))
             {
-                if (_notifier.Show(ToastText.ForNote(note))) NoteEngine.Record(_store.State, note, result.TimeUtc);
+                if (Show(ToastText.ForNote(note))) NoteEngine.Record(_store.State, note, result.TimeUtc);
                 else allShown = false;
             }
             // Send the rest about a minute later instead of leaving them for the hourly check.
@@ -306,7 +354,7 @@ namespace PCCheckup.App
         private void NotifyUptime(UsageSnapshot usage, DateTime nowUtc)
         {
             var state = _store.State;
-            if (usage.Uptime <= UptimeAdvisor.Threshold)
+            if (usage.Uptime <= _policy.RestartAfter || !_policy.RestartReminders)
             {
                 // It has been restarted, so the old suggestion no longer applies.
                 if (state.LastUptimeToastUtc != null)
@@ -316,15 +364,15 @@ namespace PCCheckup.App
                 }
                 return;
             }
-            if (!UptimeAdvisor.IsDue(usage, state, nowUtc)) return;
-            if (_notifier.Show(ToastText.ForUptime(UptimeAdvisor.Recommend(usage)))) state.LastUptimeToastUtc = nowUtc;
+            if (!UptimeAdvisor.IsDue(usage, state, nowUtc, _policy.RestartAfter, _policy.RestartRemindEvery)) return;
+            if (Show(ToastText.ForUptime(UptimeAdvisor.Recommend(usage)))) state.LastUptimeToastUtc = nowUtc;
         }
 
         /// <summary>Does nothing unless the person finished the survey and a send address is set.</summary>
         private void SendSurveyIfPending()
         {
             if (!Survey.WillSend) return;
-            var version = Application.ProductVersion;
+            var version = AppInfo.FileVersion;
             Task.Run(() => SurveySender.SendPending(SurveyStore.DefaultPath, Survey.Endpoint, version, SurveySender.Post));
         }
 
@@ -368,20 +416,123 @@ namespace PCCheckup.App
             if (updates == null) return; // No answer, perhaps no internet. Try again later and say nothing.
             var state = _store.State;
             state.LastUpdateCheckUtc = nowUtc;
+            state.UpdatesAvailable = updates.Count(u => !u.IsDriver);
+            state.DriverUpdatesAvailable = updates.Count(u => u.IsDriver);
             Log.Write("Update check finished. Available=" + updates.Count);
 
-            if (updates.Count == 0)
+            if (updates.Count == 0 || !_policy.UpdateReminders)
             {
                 _notifier.Remove("updates");
                 state.LastUpdateIds = null;
                 return;
             }
-            if (!UpdatePolicy.ShouldNotify(updates, state, nowUtc)) return;
-            if (_notifier.Show(ToastText.ForUpdates(UpdatePolicy.Describe(updates))))
+            if (!UpdatePolicy.ShouldNotify(updates, state, nowUtc, _policy.UpdateRemindEvery)) return;
+            if (Show(ToastText.ForUpdates(UpdatePolicy.Describe(updates))))
             {
                 state.LastUpdateToastUtc = nowUtc;
                 state.LastUpdateIds = UpdatePolicy.Fingerprint(updates);
             }
+        }
+
+        // ----- New versions of PC Checkup itself -----
+
+        internal IDownloader Downloader = new WebDownloader();
+        internal string UpdatePublicKey = UpdateKey.Public;
+
+        /// <summary>The daily check. It only tells the person. Installing always starts with their choice.</summary>
+        private async void LookForAppUpdate()
+        {
+            var result = await FindAppUpdate();
+            var state = _store.State;
+            var now = DateTime.UtcNow;
+            if (result.Status != AppUpdateStatus.Available || !_policy.AppUpdates || !AppUpdateSchedule.ShouldNotify(result.Update.Version, state, now)) return;
+            if (!Show(ToastText.ForAppUpdate(result.Update))) return;
+            state.LastAppUpdateToastUtc = now;
+            state.LastAppUpdateToastVersion = result.Update.Version;
+            _store.Save();
+        }
+
+        public async Task<AppUpdateResult> FindAppUpdate()
+        {
+            _checkingAppUpdate = true;
+            try
+            {
+                _store.State.LastAppUpdateAttemptUtc = DateTime.UtcNow;
+                var result = await Task.Run(() => AppUpdates.Check(Downloader, UpdatePublicKey, AppInfo.Version));
+                if (result.Status != AppUpdateStatus.CouldNotCheck) _store.State.LastAppUpdateCheckUtc = DateTime.UtcNow;
+                if (result.Status == AppUpdateStatus.UpToDate) _notifier.Remove(ToastText.AppUpdateTag);
+                _store.Save();
+                Log.Write("New version check: " + result.Status);
+                return result;
+            }
+            finally { _checkingAppUpdate = false; }
+        }
+
+        /// <summary>
+        /// Hands over to the new version, which closes this copy, replaces it, and starts again.
+        /// So this only returns if something went wrong. A silent install never shows the survey.
+        /// </summary>
+        public async Task<bool> InstallAppUpdate(AppUpdate update)
+        {
+            var path = await Task.Run(() => AppUpdates.Download(update, Downloader, AppUpdates.Folder));
+            if (path == null) return false;
+            _store.State.UpdatingToVersion = update.Version;
+            _store.Save();
+            Log.Write("Updating to " + update.Version);
+            await Task.Run(() => RunInstaller(path));
+            _store.State.UpdatingToVersion = null;
+            _store.Save();
+            return false;
+        }
+
+        private static void RunInstaller(string path)
+        {
+            try
+            {
+                using (var p = Process.Start(new ProcessStartInfo(path, "/install /silent") { UseShellExecute = false })) p.WaitForExit();
+            }
+            catch (Exception ex) { Log.Write("Could not start the new version: " + ex.GetType().Name); }
+        }
+
+        private void SayHowUpdateWent()
+        {
+            var target = _store.State.UpdatingToVersion;
+            if (target == null) return;
+            _store.State.UpdatingToVersion = null;
+            _store.Save();
+            bool updated = target == AppInfo.Version;
+            Log.Write(updated ? "Updated to " + target : "Still " + AppInfo.Version + " after trying to update to " + target);
+            Show(ToastText.ForAppUpdateResult(updated));
+        }
+
+        // ----- Appearance -----
+
+        private ToolStripMenuItem BuildAppearanceMenu()
+        {
+            var appearance = new ToolStripMenuItem("Appearance");
+            var choices = new[]
+            {
+                new { Text = "Match Windows", Choice = ThemeChoice.System },
+                new { Text = "Light", Choice = ThemeChoice.Light },
+                new { Text = "Dark", Choice = ThemeChoice.Dark }
+            };
+            foreach (var c in choices)
+            {
+                var choice = c.Choice;
+                appearance.DropDownItems.Add(new ToolStripMenuItem(c.Text, null, delegate { SetTheme(choice); }) { Tag = choice });
+            }
+            appearance.DropDownOpening += delegate
+            {
+                foreach (ToolStripMenuItem item in appearance.DropDownItems) item.Checked = (ThemeChoice)item.Tag == Theme.Choice;
+            };
+            return appearance;
+        }
+
+        internal void SetTheme(ThemeChoice choice)
+        {
+            _store.State.Theme = Theme.ToSaved(choice);
+            _store.Save();
+            Theme.Choice = choice; // Open windows change straight away.
         }
 
         // ----- Windows -----
@@ -406,6 +557,14 @@ namespace PCCheckup.App
         {
             if (!BringExistingWindowForward()) ShowWindow(new MainForm(this, VisibleIssues(), true));
             else if (!_window.IsWorking) _window.ShowNotes();
+        }
+
+        private void OpenAppUpdate()
+        {
+            if (!_policy.AppUpdates) { OpenWindow(); return; } // The IT team delivers new versions.
+            // A new window starts on the notes page, so known problems don't count as seen.
+            if (!BringExistingWindowForward()) ShowWindow(new MainForm(this, VisibleIssues(), true));
+            if (!_window.IsWorking) _window.ShowAppUpdate();
         }
 
         private void OpenRestartOffer()
@@ -464,6 +623,7 @@ namespace PCCheckup.App
         private void Shutdown()
         {
             _tick.Stop();
+            Theme.Changed -= _themeChanged;
             if (_watcher != null) _watcher.Dispose();
             _tray.Visible = false;
             _tray.Dispose();
@@ -540,6 +700,8 @@ namespace PCCheckup.App
         public void Ignore(Issue issue) { }
         public string SaveReport() { return Report.SaveToDesktop("PC Checkup practice report. This is an example with no real data.\r\n", DateTime.UtcNow); }
         public void RequestScan() { }
+        public Task<AppUpdateResult> FindAppUpdate() { return Task.FromResult(new AppUpdateResult()); }
+        public Task<bool> InstallAppUpdate(AppUpdate update) { return Task.FromResult(false); }
 
         public static List<Issue> SampleIssues()
         {

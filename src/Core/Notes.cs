@@ -49,6 +49,8 @@ namespace PCCheckup.Core
         [DataMember] public string Meaning;
         [DataMember] public string Advice;
         [DataMember] public DateTime WhenUtc;
+        /// <summary>A message the person's IT team sent, rather than one about an error.</summary>
+        [DataMember] public bool FromIt;
     }
 
     [DataContract]
@@ -255,7 +257,38 @@ namespace PCCheckup.Core
         /// <summary>When <paramref name="more"/> is true, others are waiting for the next check.</summary>
         public static List<Note> Pick(IEnumerable<ErrorGroup> groups, IList<Issue> issues, AppState state, out bool more)
         {
+            return Pick(groups, issues, state, NotePolicy.Default, DateTime.MinValue, out more);
+        }
+
+        /// <summary>
+        /// Applies the organization's settings too. Errors the settings leave out are remembered as
+        /// already told, so turning them back on later doesn't bring up old errors. While the
+        /// pacing gap hasn't passed, nothing is picked and the errors wait for a later check.
+        /// </summary>
+        public static List<Note> Pick(IEnumerable<ErrorGroup> groups, IList<Issue> issues, AppState state, NotePolicy policy, DateTime nowUtc, out bool more)
+        {
             more = false;
+            var picks = Candidates(groups, issues, state);
+            foreach (var left in picks.Where(n => !policy.Allows(n.Text)).ToList())
+            {
+                MarkTold(state, left);
+                picks.Remove(left);
+            }
+            if (picks.Count == 0) return picks;
+            if (policy.ErrorNoteGap > TimeSpan.Zero && state.LastErrorNoteUtc != null && nowUtc - state.LastErrorNoteUtc.Value < policy.ErrorNoteGap)
+                return new List<Note>();
+
+            more = picks.Count > policy.MaxErrorNotesPerCheck;
+            return picks
+                .OrderBy(n => n.Text.Routine)
+                .ThenBy(n => n.Text.CenterOnly)
+                .ThenByDescending(n => n.Group.LastUtc)
+                .Take(policy.MaxErrorNotesPerCheck)
+                .ToList();
+        }
+
+        private static List<Note> Candidates(IEnumerable<ErrorGroup> groups, IList<Issue> issues, AppState state)
+        {
             if (state.NotesBaselineUtc == null) return new List<Note>();
 
             var picks = new List<Note>();
@@ -272,27 +305,33 @@ namespace PCCheckup.Core
                 if (previous != null && group.LastUtc <= previous.LastUtc) continue; // Already told about this one.
                 picks.Add(note);
             }
-
-            more = picks.Count > MaxPerCheck;
-            return picks
-                .OrderBy(n => n.Text.Routine)
-                .ThenBy(n => n.Text.CenterOnly)
-                .ThenByDescending(n => n.Group.LastUtc)
-                .Take(MaxPerCheck)
-                .ToList();
+            return picks;
         }
 
         /// <summary>Remembers the event's own time, so the very next occurrence counts as new.</summary>
         public static void Record(AppState state, Note note, DateTime nowUtc)
         {
-            var told = SavedTime(note.Group.LastUtc);
-            var previous = state.Notified.FirstOrDefault(n => n.Key == note.Key);
-            if (previous == null) state.Notified.Add(new NotifiedType { Key = note.Key, LastUtc = told });
-            else previous.LastUtc = told;
+            MarkTold(state, note);
+            state.LastErrorNoteUtc = nowUtc;
 
             // A repeat moves to the top, so one busy error can't push everything else off the list.
             state.RecentNotes.RemoveAll(r => r.Title == note.Text.Title && r.Meaning == note.Text.Meaning);
             state.RecentNotes.Insert(0, new NoteRecord { Title = note.Text.Title, Meaning = note.Text.Meaning, Advice = note.Text.Advice, WhenUtc = nowUtc });
+            if (state.RecentNotes.Count > MaxRecent) state.RecentNotes.RemoveRange(MaxRecent, state.RecentNotes.Count - MaxRecent);
+        }
+
+        private static void MarkTold(AppState state, Note note)
+        {
+            var told = SavedTime(note.Group.LastUtc);
+            var previous = state.Notified.FirstOrDefault(n => n.Key == note.Key);
+            if (previous == null) state.Notified.Add(new NotifiedType { Key = note.Key, LastUtc = told });
+            else previous.LastUtc = told;
+        }
+
+        /// <summary>An IT message joins the recent notes, so the person can read it again later.</summary>
+        public static void RecordItMessage(AppState state, string title, string body, DateTime nowUtc)
+        {
+            state.RecentNotes.Insert(0, new NoteRecord { Title = title, Meaning = body, Advice = "", WhenUtc = nowUtc, FromIt = true });
             if (state.RecentNotes.Count > MaxRecent) state.RecentNotes.RemoveRange(MaxRecent, state.RecentNotes.Count - MaxRecent);
         }
 

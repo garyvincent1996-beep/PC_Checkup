@@ -1,0 +1,5 @@
+{
+  "age": ["18-34", "35-54", "55-64", "65-74", "75-plus", "prefer-not"],
+  "experience": ["new", "basic", "comfortable", "advanced", "prefer-not"],
+  "use": ["everyday", "specific-program", "heavy", "prefer-not"]
+}

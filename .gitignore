@@ -1,0 +1,17 @@
+# Made by release.ps1 and published on GitHub as a release
+release/
+
+# The update signing key must never be committed
+update-key.xml
+
+# Survey server tools and local test data
+node_modules/
+.wrangler/
+
+# The enterprise edition is private for now, so it exists only on the developer's PC. Back it up separately.
+/enterprise/
+/src/Enterprise/
+/tests/Tests.Enterprise.cs
+/tests/fixtures/
+/dist/PCCheckup-Enterprise.exe
+/build/PCCheckup.Tests-Enterprise.exe

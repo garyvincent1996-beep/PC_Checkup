@@ -22,6 +22,9 @@ namespace PCCheckup.App
         void Ignore(Issue issue);
         string SaveReport();
         void RequestScan();
+        Task<AppUpdateResult> FindAppUpdate();
+        /// <summary>Returns false if the update didn't happen. If it works, this copy closes before it can return.</summary>
+        Task<bool> InstallAppUpdate(AppUpdate update);
     }
 
     /// <summary>
@@ -30,11 +33,12 @@ namespace PCCheckup.App
     /// </summary>
     public sealed class MainForm : Form
     {
-        private static readonly Color Ink = Color.FromArgb(32, 32, 32);
-        private static readonly Color Muted = Color.FromArgb(80, 80, 80);
-        private static readonly Color Accent = Color.FromArgb(0, 84, 166);
-        private static readonly Color Good = Color.FromArgb(16, 110, 60);
-        private static readonly Color Warn = Color.FromArgb(160, 70, 0);
+        // Colors come from the current look (light or dark), so a change applies to the next page drawn.
+        private static Color Ink { get { return Theme.Current.Ink; } }
+        private static Color Muted { get { return Theme.Current.Muted; } }
+        private static Color Accent { get { return Theme.Current.Accent; } }
+        private static Color Good { get { return Theme.Current.Good; } }
+        private static Color Warn { get { return Theme.Current.Warn; } }
 
         private readonly IAppHost _host;
         private readonly List<Issue> _queue = new List<Issue>();
@@ -49,6 +53,8 @@ namespace PCCheckup.App
         private bool _checking;
         private bool _issueShown;
         private bool _viewingNotes;
+        private bool _viewingUpdate;
+        private int _updateVisit;
 
         public bool IsWorking { get { return _working; } }
         internal bool IsViewingNotes { get { return _viewingNotes; } }
@@ -67,7 +73,7 @@ namespace PCCheckup.App
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            if (!SystemInformation.HighContrast) BackColor = Color.White;
+            FollowTheme();
 
             _footer = new Panel { Dock = DockStyle.Bottom, Height = S(96), Padding = new Padding(S(24), S(16), S(24), S(16)) };
             _buttons = new FlowLayoutPanel { Dock = DockStyle.Right, FlowDirection = FlowDirection.RightToLeft, WrapContents = false, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
@@ -76,6 +82,7 @@ namespace PCCheckup.App
             _scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(S(32), S(24), S(32), S(8)) };
             _content = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Location = new Point(S(32), S(24)) };
             _scroll.Controls.Add(_content);
+            Theme.StyleScrolling(_scroll, _palette);
 
             Controls.Add(_footer);
             Controls.Add(_scroll);
@@ -86,13 +93,31 @@ namespace PCCheckup.App
         }
 
         private int S(int value) { return (int)Math.Round(value * _scale); }
+
+        private Palette _palette;
+
+        private void FollowTheme()
+        {
+            _palette = Theme.Current;
+            Theme.StyleWindow(this, _palette);
+            EventHandler changed = delegate
+            {
+                if (IsDisposed) return;
+                var next = Theme.Current;
+                Theme.Recolor(this, _palette, next);
+                _palette = next;
+            };
+            Theme.Changed += changed;
+            Disposed += delegate { Theme.Changed -= changed; };
+        }
+
         private int TextWidth { get { return ClientSize.Width - S(32) * 2 - SystemInformation.VerticalScrollBarWidth; } }
 
         /// <summary>Replaces the problem list, unless the person is partway through one.</summary>
         public void UpdateIssues(IEnumerable<Issue> issues)
         {
             _checking = false;
-            if (_working || _viewingNotes) return; // A check can start at any moment, so don't move someone off the page.
+            if (_working || _viewingNotes || _viewingUpdate) return; // A check can start at any moment, so don't move someone off the page.
             if (_index < _queue.Count && _queue.Count > 0) return;
             _queue.Clear();
             _handled.Clear();
@@ -106,6 +131,7 @@ namespace PCCheckup.App
         internal void ShowCurrent()
         {
             _viewingNotes = false;
+            _viewingUpdate = false;
             if (_index >= _queue.Count) ShowAllDone();
             else ShowIssue(_queue[_index]);
         }
@@ -155,6 +181,7 @@ namespace PCCheckup.App
         {
             ClearPage();
             _viewingNotes = true;
+            _viewingUpdate = false;
             AddHeading("Recent notes", Ink);
             var notes = _host.RecentNotes;
             if (notes.Count == 0)
@@ -163,15 +190,12 @@ namespace PCCheckup.App
             {
                 var local = note.WhenUtc.ToLocalTime();
                 AddLabel(note.Title, 14f, FontStyle.Bold, Ink, 20);
-                AddSmall(local.ToString("MMMM d") + " at " + local.ToString("t"), Muted, false);
+                var when = local.ToString("MMMM d") + " at " + local.ToString("t");
+                AddSmall(note.FromIt ? ToastText.FromItFooter + ", " + when : when, Muted, false);
                 AddLabel(note.Meaning, 13f, FontStyle.Regular, Ink, 4);
-                AddLabel(note.Advice, 13f, FontStyle.Regular, Ink, 4);
+                if (!string.IsNullOrEmpty(note.Advice)) AddLabel(note.Advice, 13f, FontStyle.Regular, Ink, 4);
             }
-            var back = AddButton(_index < _queue.Count ? "Back" : "Close", true, delegate
-            {
-                if (_index < _queue.Count) ShowCurrent();
-                else Close();
-            });
+            var back = AddBackButton(_index < _queue.Count ? "Back" : "Close", true);
             if (notes.Count > 0)
                 AddButton("Save a report", false, delegate
                 {
@@ -187,6 +211,88 @@ namespace PCCheckup.App
                     }
                 });
             AcceptButton = back;
+        }
+
+        private Button AddBackButton(string text, bool primary)
+        {
+            return AddButton(text, primary, delegate
+            {
+                if (_index < _queue.Count) ShowCurrent();
+                else Close();
+            });
+        }
+
+        // ----- New versions of PC Checkup itself -----
+
+        internal async void ShowAppUpdate()
+        {
+            _viewingNotes = false;
+            _viewingUpdate = true;
+            int visit = ++_updateVisit;
+            ClearPage();
+            AddHeading("Looking for a new version...", Ink);
+            AddBody("This usually takes a few seconds.");
+            AcceptButton = AddBackButton(_index < _queue.Count ? "Back" : "Close", true);
+
+            var result = await _host.FindAppUpdate();
+            // The person may have closed the window, moved on, or asked again in the meantime.
+            if (IsDisposed || !_viewingUpdate || visit != _updateVisit) return;
+            ShowAppUpdateResult(result);
+        }
+
+        internal void ShowAppUpdateResult(AppUpdateResult result)
+        {
+            ClearPage();
+            if (result.Status == AppUpdateStatus.Available)
+            {
+                AddHeading("A new version is ready", Ink);
+                AddBody("You have version " + AppInfo.Version + ". Version " + result.Update.Version + " is available.");
+                if (!string.IsNullOrWhiteSpace(result.Update.Notes)) AddSection("What's new", result.Update.Notes.Trim());
+                AddSection("What happens next", "PC Checkup will close for a moment and come back by itself. Your settings are kept.");
+                AcceptButton = AddButton("Update now", true, delegate { StartAppUpdate(result.Update); });
+                AddBackButton("Not now", false);
+                return;
+            }
+            if (result.Status == AppUpdateStatus.UpToDate)
+            {
+                AddHeading("You have the newest version", Good);
+                AddBody("This is " + AppInfo.Label + ".");
+            }
+            else
+            {
+                AddHeading("We couldn't look for a new version", Warn);
+                AddBody("Please check that you're connected to the internet, then try again. We'll also try again later by ourselves.");
+            }
+            AcceptButton = AddBackButton(_index < _queue.Count ? "Back" : "Close", true);
+        }
+
+        private async void StartAppUpdate(AppUpdate update)
+        {
+            _working = true;
+            ShowAppUpdating();
+            try { await _host.InstallAppUpdate(update); }
+            catch (Exception ex) { Log.Write("Update failed: " + ex.GetType().Name); }
+            _working = false;
+            if (IsDisposed) return; // It worked, and this copy is closing.
+            if (!Visible) Show();
+            ShowAppUpdateProblem();
+            Activate();
+        }
+
+        internal void ShowAppUpdating()
+        {
+            ClearPage();
+            AddHeading("Updating PC Checkup...", Ink);
+            AddBody("This window will close when the new version is ready. PC Checkup will come back by itself, near the clock.");
+            _content.Controls.Add(new ProgressBar { Style = ProgressBarStyle.Marquee, Width = TextWidth, Height = S(20), Margin = new Padding(0, S(20), 0, 0) });
+        }
+
+        internal void ShowAppUpdateProblem()
+        {
+            ClearPage();
+            AddHeading("The update didn't finish", Warn);
+            AddBody("You still have version " + AppInfo.Version + ", and it's working normally. Please check your internet connection and try again later.");
+            AcceptButton = AddBackButton(_index < _queue.Count ? "Back" : "Close", true);
         }
 
         /// <summary>Skips straight to the "Before we start" step, for a choice already made on a notification.</summary>
@@ -225,7 +331,8 @@ namespace PCCheckup.App
                 AddButton("Remind me tomorrow", false, delegate { _host.Snooze(issue); Next(); });
             AcceptButton = primary;
 
-            var more = new LinkLabel { Text = "More options", AutoSize = true, Dock = DockStyle.Left, TextAlign = ContentAlignment.MiddleLeft, LinkColor = Accent, ActiveLinkColor = Accent, VisitedLinkColor = Accent };
+            var more = new LinkLabel { Text = "More options", AutoSize = true, Dock = DockStyle.Left, TextAlign = ContentAlignment.MiddleLeft };
+            Theme.StyleLink(more, Theme.Current);
             more.LinkClicked += delegate { ShowMoreOptions(issue); };
             _footer.Controls.Add(more);
         }
@@ -435,13 +542,7 @@ namespace PCCheckup.App
                 Padding = new Padding(S(12), 0, S(12), 0),
                 UseMnemonic = false
             };
-            if (primary && !SystemInformation.HighContrast)
-            {
-                button.BackColor = Accent;
-                button.ForeColor = Color.White;
-                button.FlatStyle = FlatStyle.Flat;
-                button.FlatAppearance.BorderSize = 0;
-            }
+            Theme.StyleButton(button, primary, Theme.Current);
             button.Click += onClick;
             _buttons.Controls.Add(button);
             return button;
@@ -467,9 +568,17 @@ namespace PCCheckup.App
             Func<int, int> s = v => (int)Math.Round(v * scale);
             AutoScaleMode = AutoScaleMode.None;
             ClientSize = new Size(s(680), s(480));
+            var look = Theme.Current;
+            Theme.StyleWindow(this, look);
 
             var intro = new Label { Dock = DockStyle.Top, Height = s(56), Padding = new Padding(s(16), s(12), s(16), 0), Text = "These are technical details for anyone helping you with your computer.", UseMnemonic = false };
-            var details = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Text = Report.Describe(issue).Trim(), Font = new Font("Consolas", 10f), BackColor = SystemColors.Window };
+            var details = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Text = Report.Describe(issue).Trim(), Font = new Font("Consolas", 10f), BackColor = look.Field };
+            if (!SystemInformation.HighContrast)
+            {
+                intro.ForeColor = look.Ink;
+                details.ForeColor = look.Ink;
+                Theme.StyleScrolling(details, look);
+            }
             var bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = s(76), FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(s(8), s(12), s(8), 0) };
 
             var close = NewButton("Close", s);
@@ -510,7 +619,9 @@ namespace PCCheckup.App
 
         private static Button NewButton(string text, Func<int, int> s)
         {
-            return new Button { Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, MinimumSize = new Size(s(100), s(48)), Padding = new Padding(s(6), 0, s(6), 0), UseMnemonic = false };
+            var button = new Button { Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, MinimumSize = new Size(s(100), s(48)), Padding = new Padding(s(6), 0, s(6), 0), UseMnemonic = false };
+            Theme.StyleButton(button, false, Theme.Current);
+            return button;
         }
     }
 }

@@ -5,11 +5,12 @@ using System.Threading;
 using System.Windows.Forms;
 using PCCheckup.Core;
 
-[assembly: AssemblyTitle("PC Checkup")]
-[assembly: AssemblyProduct("PC Checkup")]
+[assembly: AssemblyTitle(AppInfo.NameWithEdition)]
+[assembly: AssemblyProduct(AppInfo.NameWithEdition)]
 [assembly: AssemblyDescription("Quietly checks for serious problems on your computer")]
-[assembly: AssemblyVersion("0.4.2.0")]
-[assembly: AssemblyFileVersion("0.4.2.0")]
+[assembly: AssemblyVersion(AppInfo.FileVersion)]
+[assembly: AssemblyFileVersion(AppInfo.FileVersion)]
+[assembly: AssemblyInformationalVersion(AppInfo.Version + " " + Edition.Name)]
 
 namespace PCCheckup.App
 {
@@ -24,6 +25,7 @@ namespace PCCheckup.App
             if (first == "/fix") return FixWorker.Run(args.Skip(1).ToArray());
 
             Application.EnableVisualStyles();
+            Theme.LoadSaved();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
             Application.ThreadException += (s, e) => Log.Write("Unexpected error: " + e.Exception.GetType().Name);
@@ -44,7 +46,12 @@ namespace PCCheckup.App
                     return 0;
                 case "/install":
                     if (!silent) return Installer.PromptAndInstall();
-                    Installer.Install();
+                    try { Installer.Install(); }
+                    catch (Exception ex)
+                    {
+                        Log.Write("Silent install failed: " + ex.GetType().Name);
+                        return 1;
+                    }
                     return 0;
                 case "/uninstall":
                     return Installer.Uninstall(silent);
@@ -84,6 +91,7 @@ namespace PCCheckup.App
                 case StartupAction.Background: return;
                 case StartupAction.Notes: name = TrayApp.NotesEventName; break;
                 case StartupAction.Restart: name = TrayApp.RestartEventName; break;
+                case StartupAction.Update: name = TrayApp.UpdateEventName; break;
                 default: name = TrayApp.ShowEventName; break;
             }
             EventWaitHandle signal;

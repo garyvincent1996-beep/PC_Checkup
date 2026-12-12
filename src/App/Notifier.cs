@@ -42,6 +42,8 @@ namespace PCCheckup.App
         public const string Open = "pc-checkup:open";
         public const string Notes = "pc-checkup:notes";
         public const string Restart = "pc-checkup:restart";
+        /// <summary>Only opens the page that asks. It never installs anything by itself.</summary>
+        public const string Update = "pc-checkup:update";
 
         public static StartupAction? Parse(string link)
         {
@@ -50,6 +52,7 @@ namespace PCCheckup.App
                 case Open: return StartupAction.OpenWindow;
                 case Notes: return StartupAction.Notes;
                 case Restart: return StartupAction.Restart;
+                case Update: return StartupAction.Update;
                 default: return null;
             }
         }
@@ -192,7 +195,7 @@ namespace PCCheckup.App
     }
 
     /// <summary>Turns each kind of finding into calm wording for a notification.</summary>
-    public static class ToastText
+    public static partial class ToastText
     {
         private const string SeeDetails = "See details";
 
@@ -227,6 +230,8 @@ namespace PCCheckup.App
             };
         }
 
+        public const string FromItFooter = "From your IT team";
+
         public static ToastRequest ForUpdates(UpdateMessage message)
         {
             return new ToastRequest
@@ -238,6 +243,35 @@ namespace PCCheckup.App
                 Launch = message.SettingsUri,
                 ButtonText = "Open Windows Update",
                 ButtonTarget = message.SettingsUri
+            };
+        }
+
+        public const string AppUpdateTag = "app-update";
+
+        public static ToastRequest ForAppUpdate(AppUpdate update)
+        {
+            return new ToastRequest
+            {
+                Tag = AppUpdateTag,
+                Title = "A new version of PC Checkup is ready",
+                Body = "Version " + update.Version + " is available. Updating takes less than a minute and keeps your settings.",
+                Footer = "No need to rush",
+                Launch = Links.Update,
+                ButtonText = "Update...",
+                ButtonTarget = Links.Update
+            };
+        }
+
+        public static ToastRequest ForAppUpdateResult(bool updated)
+        {
+            return new ToastRequest
+            {
+                Tag = AppUpdateTag,
+                Title = updated ? "PC Checkup is up to date" : "PC Checkup wasn't updated",
+                Body = updated ? "You now have version " + AppInfo.Version + ". Your settings were kept."
+                    : "You still have version " + AppInfo.Version + ", and it's working normally. You can try the update again at any time.",
+                Footer = updated ? "There's nothing you need to do" : "No need to rush",
+                Launch = updated ? Links.Open : Links.Update
             };
         }
 

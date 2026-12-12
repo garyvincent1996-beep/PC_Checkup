@@ -1,6 +1,10 @@
-# Builds dist\PCCheckup.exe and runs the tests.
+# Builds dist\PCCheckup-<edition>.exe for each edition in this folder, and runs its tests.
+# Editions share src\Core and src\App. Each adds its own folder, such as src\Personal.
 # Needs only the compiler included with Windows (no SDK or downloads).
-param([switch]$SkipTests)
+param(
+    [ValidateSet('Personal', 'Enterprise')][string[]]$Edition = @('Personal', 'Enterprise' | Where-Object { Test-Path (Join-Path $PSScriptRoot "src\$_") }),
+    [switch]$SkipTests
+)
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -56,15 +60,22 @@ $common = @('/nologo', '/optimize+', '/platform:anycpu', '/warnaserror-') + $ref
 $core = Get-ChildItem (Join-Path $root 'src\Core\*.cs') | ForEach-Object FullName
 $app = Get-ChildItem (Join-Path $root 'src\App\*.cs') | ForEach-Object FullName
 
-$exe = Join-Path $dist 'PCCheckup.exe'
-& $csc @common '/target:winexe' "/out:$exe" "/win32icon:$iconPath" "/win32manifest:$(Join-Path $root 'app.manifest')" @core @app
-if ($LASTEXITCODE -ne 0) { throw 'App build failed' }
-Write-Host "Built $exe ($([math]::Round((Get-Item $exe).Length / 1KB)) KB)"
+$manifest = Join-Path $root 'app.manifest'
 
-if ($SkipTests) { return }
+foreach ($name in $Edition) {
+    $own = @(Get-ChildItem (Join-Path $root "src\$name\*.cs") | ForEach-Object FullName)
 
-$tests = Join-Path $build 'PCCheckup.Tests.exe'
-& $csc @common '/reference:System.Web.Extensions.dll' '/target:exe' "/out:$tests" '/main:PCCheckup.Tests.TestProgram' "/win32manifest:$(Join-Path $root 'app.manifest')" @core @app (Join-Path $root 'tests\Tests.cs')
-if ($LASTEXITCODE -ne 0) { throw 'Test build failed' }
-& $tests
-if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
+    $exe = Join-Path $dist "PCCheckup-$name.exe"
+    & $csc @common '/target:winexe' "/out:$exe" "/win32icon:$iconPath" "/win32manifest:$manifest" @core @app @own
+    if ($LASTEXITCODE -ne 0) { throw "$name build failed" }
+    Write-Host "Built $exe ($([math]::Round((Get-Item $exe).Length / 1KB)) KB)"
+
+    if ($SkipTests) { continue }
+
+    $tests = Join-Path $build "PCCheckup.Tests-$name.exe"
+    $testFiles = 'Tests.cs', "Tests.$name.cs" | ForEach-Object { Join-Path $root "tests\$_" }
+    & $csc @common '/reference:System.Web.Extensions.dll' '/target:exe' "/out:$tests" '/main:PCCheckup.Tests.TestProgram' "/win32manifest:$manifest" @core @app @own @testFiles
+    if ($LASTEXITCODE -ne 0) { throw "$name test build failed" }
+    & $tests
+    if ($LASTEXITCODE -ne 0) { throw "$name tests failed" }
+}

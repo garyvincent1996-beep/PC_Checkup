@@ -8,9 +8,10 @@ namespace PCCheckup.App
     /// <summary>One question per screen, with large choices and an easy way out.</summary>
     public sealed class SurveyForm : Form
     {
-        private static readonly Color Ink = Color.FromArgb(32, 32, 32);
-        private static readonly Color Muted = Color.FromArgb(80, 80, 80);
-        private static readonly Color Accent = Color.FromArgb(0, 84, 166);
+        // Colors come from the current look (light or dark), so a change applies to the next page drawn.
+        private static Color Ink { get { return Theme.Current.Ink; } }
+        private static Color Muted { get { return Theme.Current.Muted; } }
+        private static Color Accent { get { return Theme.Current.Accent; } }
 
         private readonly bool _willSend;
         private readonly string[] _answers = new string[Survey.Questions.Length];
@@ -36,7 +37,7 @@ namespace PCCheckup.App
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            if (!SystemInformation.HighContrast) BackColor = Color.White;
+            FollowTheme();
 
             _footer = new Panel { Dock = DockStyle.Bottom, Height = S(96), Padding = new Padding(S(24), S(16), S(24), S(16)) };
             _buttons = new FlowLayoutPanel { Dock = DockStyle.Right, FlowDirection = FlowDirection.RightToLeft, WrapContents = false, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
@@ -45,6 +46,7 @@ namespace PCCheckup.App
             var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
             _content = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Location = new Point(S(32), S(24)) };
             scroll.Controls.Add(_content);
+            Theme.StyleScrolling(scroll, _palette);
 
             Controls.Add(_footer);
             Controls.Add(scroll);
@@ -54,6 +56,24 @@ namespace PCCheckup.App
         }
 
         private int S(int value) { return (int)Math.Round(value * _scale); }
+
+        private Palette _palette;
+
+        private void FollowTheme()
+        {
+            _palette = Theme.Current;
+            Theme.StyleWindow(this, _palette);
+            EventHandler changed = delegate
+            {
+                if (IsDisposed) return;
+                var next = Theme.Current;
+                Theme.Recolor(this, _palette, next);
+                _palette = next;
+            };
+            Theme.Changed += changed;
+            Disposed += delegate { Theme.Changed -= changed; };
+        }
+
         private int TextWidth { get { return ClientSize.Width - S(32) * 2 - SystemInformation.VerticalScrollBarWidth; } }
 
         // Exposed for the tests, which walk through the survey the way a person would.
@@ -73,6 +93,8 @@ namespace PCCheckup.App
 
         internal void PressNext() { _next.PerformClick(); }
 
+        private bool WillSendThese { get { return _willSend && Survey.MaySendAge(_answers[0]); } }
+
         private void ShowQuestion()
         {
             _content.SuspendLayout();
@@ -88,7 +110,7 @@ namespace PCCheckup.App
                 AddLabel("Would you help us with 3 quick questions?", 19f, FontStyle.Bold, Ink, 0);
                 AddLabel("This is optional, and PC Checkup works the same either way. We don't ask for your name or email. "
                     + (_willSend
-                        ? "If you finish, we'll send your answers so we can learn who uses PC Checkup."
+                        ? "If you finish, we'll send your answers so we can learn who uses PC Checkup. If you're under 18, they stay on this computer."
                         : "Your answers stay on this computer."), 13f, FontStyle.Regular, Ink, 8);
             }
             AddLabel("Question " + (_index + 1) + " of " + Survey.Questions.Length, 11f, FontStyle.Regular, Muted, _index == 0 ? 18 : 0);
@@ -118,13 +140,15 @@ namespace PCCheckup.App
             }
 
             bool last = _index == Survey.Questions.Length - 1;
-            _next = AddButton(last ? (_willSend ? "Send my answers" : "Finish") : "Next", true, delegate { OnNext(); });
+            if (last && _willSend && !WillSendThese) AddLabel("Your answers will stay on this computer.", 13f, FontStyle.Regular, Ink, 18);
+            _next = AddButton(last ? (WillSendThese ? "Send my answers" : "Finish") : "Next", true, delegate { OnNext(); });
             _next.Enabled = _answers[_index] != null;
             AcceptButton = _next;
             if (_index > 0)
                 AddButton("Back", false, delegate { _index--; ShowQuestion(); });
 
-            var skip = new LinkLabel { Text = "Skip the survey", AutoSize = true, Dock = DockStyle.Left, TextAlign = ContentAlignment.MiddleLeft, LinkColor = Accent, ActiveLinkColor = Accent, VisitedLinkColor = Accent };
+            var skip = new LinkLabel { Text = "Skip the survey", AutoSize = true, Dock = DockStyle.Left, TextAlign = ContentAlignment.MiddleLeft };
+            Theme.StyleLink(skip, Theme.Current);
             skip.LinkClicked += delegate { Close(); };
             _footer.Controls.Add(skip);
             _content.ResumeLayout();
@@ -147,7 +171,8 @@ namespace PCCheckup.App
                 Age = _answers[0],
                 Experience = _answers[1],
                 Use = _answers[2],
-                WhenUtc = DateTime.UtcNow
+                WhenUtc = DateTime.UtcNow,
+                AgreedToSend = WillSendThese
             };
             Close();
         }
@@ -180,17 +205,8 @@ namespace PCCheckup.App
                 Padding = new Padding(S(12), 0, S(12), 0),
                 UseMnemonic = false
             };
-            if (primary && !SystemInformation.HighContrast)
-            {
-                button.BackColor = Accent;
-                button.ForeColor = Color.White;
-                button.FlatStyle = FlatStyle.Flat;
-                button.FlatAppearance.BorderSize = 0;
-                button.EnabledChanged += delegate
-                {
-                    button.BackColor = button.Enabled ? Accent : Color.FromArgb(225, 225, 225);
-                };
-            }
+            Theme.StyleButton(button, primary, Theme.Current);
+            if (primary) button.EnabledChanged += delegate { Theme.StyleButton(button, true, Theme.Current); };
             button.Click += onClick;
             _buttons.Controls.Add(button);
             return button;

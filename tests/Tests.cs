@@ -36,6 +36,8 @@ namespace PCCheckup.Tests
         public void Ignore(Issue issue) { }
         public string SaveReport() { return ""; }
         public void RequestScan() { }
+        public Task<AppUpdateResult> FindAppUpdate() { return new TaskCompletionSource<AppUpdateResult>().Task; }
+        public Task<bool> InstallAppUpdate(AppUpdate update) { return new TaskCompletionSource<bool>().Task; }
     }
 
     internal sealed class FakeNotifier : INotifier
@@ -47,7 +49,19 @@ namespace PCCheckup.Tests
         public void Remove(string tag) { Removed.Add(tag); }
     }
 
-    public static class TestProgram
+    internal sealed class FakeDownloader : IDownloader
+    {
+        public Dictionary<string, byte[]> Files = new Dictionary<string, byte[]>();
+        public bool Offline;
+        public byte[] Get(string url, int maxBytes)
+        {
+            if (Offline) throw new System.Net.WebException("offline");
+            byte[] bytes;
+            return Files.TryGetValue(url, out bytes) ? bytes : null;
+        }
+    }
+
+    public static partial class TestProgram
     {
         private static int _passed, _failed;
         private static readonly DateTime Now = new DateTime(2026, 12, 7, 12, 0, 0, DateTimeKind.Utc);
@@ -77,11 +91,18 @@ namespace PCCheckup.Tests
             if (args.Length >= 1 && args[0] == "--popup") return PopupFlow();
             if (args.Length >= 1 && args[0] == "--updates") { RealUpdates(); return 0; }
             if (args.Length >= 1 && args[0] == "--center") { Console.WriteLine(WindowsNotifier.CountInCenter()); return 0; }
+            if (args.Length == 3 && args[0] == "--check-release") return CheckRelease(args[1], args[2]);
+            if (args.Length == 2 && args[0] == "--test-survey-send") return TestSurveySend(args[1]);
+            int? editionResult = null;
+            RunEditionCommand(args, ref editionResult);
+            if (editionResult != null) return editionResult.Value;
 
             RuleTests();
             RuleCatalogTests();
             NoteTests();
             UpdateTests();
+            AppUpdateTests();
+            AppUpdateTrayTests();
             UptimeTests();
             ToastTests();
             SurveyTests();
@@ -89,11 +110,28 @@ namespace PCCheckup.Tests
             LiveTests();
             ScheduleTests();
             StateTests();
+            LabelTests();
+            EditionTests();
+            ThemeTests();
+            InstallerCopyTests();
             WorkerTests();
             RealScanSmokeTest();
 
             Console.WriteLine("Passed " + _passed + ", failed " + _failed);
             return _failed == 0 ? 0 : 1;
+        }
+
+        // Each edition's own commands and tests are in Tests.Personal.cs and Tests.Enterprise.cs.
+        static partial void RunEditionCommand(string[] args, ref int? result);
+        static partial void EditionTests();
+
+        private static void LabelTests()
+        {
+            var info = FileVersionInfo.GetVersionInfo(typeof(TrayApp).Assembly.Location);
+            Check("file version matches", info.FileVersion == AppInfo.FileVersion);
+            Check("file details name the edition", info.ProductVersion == AppInfo.Version + " " + Edition.Name && info.ProductName == AppInfo.NameWithEdition);
+            var manifest = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "app.manifest");
+            Check("app.manifest has the same version", File.ReadAllText(manifest).Contains("version=\"" + AppInfo.FileVersion + "\""));
         }
 
         private static void RuleTests()
@@ -460,6 +498,157 @@ namespace PCCheckup.Tests
             Console.WriteLine("Advice now: " + UptimeAdvisor.Recommend(real).Title + " / " + UptimeAdvisor.Recommend(real).Body);
         }
 
+        // ----- New versions of PC Checkup itself -----
+
+        private static string Sign(System.Security.Cryptography.RSACryptoServiceProvider key, string payload)
+        {
+            var bytes = System.Text.Encoding.UTF8.GetBytes(payload);
+            return "{\"payload\":\"" + Convert.ToBase64String(bytes) + "\",\"signature\":\"" + Convert.ToBase64String(key.SignData(bytes, "SHA256")) + "\"}";
+        }
+
+        private static string Details(byte[] program, string version = "9.0.0", string edition = Edition.Name)
+        {
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                return "{\"edition\":\"" + edition + "\",\"version\":\"" + version + "\",\"sha256\":\"" + BitConverter.ToString(sha.ComputeHash(program)).Replace("-", "")
+                    + "\",\"size\":" + program.Length + ",\"notes\":\"Better.\"}";
+        }
+
+        private static void AppUpdateTests()
+        {
+            using (var key = new System.Security.Cryptography.RSACryptoServiceProvider(2048) { PersistKeyInCsp = false })
+            using (var otherKey = new System.Security.Cryptography.RSACryptoServiceProvider(2048) { PersistKeyInCsp = false })
+            {
+                var pub = key.ToXmlString(false);
+                var program = new byte[] { 1, 2, 3, 4, 5 };
+                var good = Sign(key, Details(program));
+                var update = AppUpdates.Read(good, pub);
+                Check("signed details read", update != null && update.Version == "9.0.0" && update.Size == 5 && update.Notes == "Better.");
+                Check("another key's signature is refused", AppUpdates.Read(Sign(otherKey, Details(program)), pub) == null);
+                Check("the built-in key refuses a test signature", AppUpdates.Read(good, UpdateKey.Public) == null);
+                Check("the built-in key has no private half", !UpdateKey.Public.Contains("<D>") && !UpdateKey.Public.Contains("<P>"));
+                var changed = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(Details(program, "9.0.1")));
+                var original = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(Details(program)));
+                Check("changed details are refused", AppUpdates.Read(good.Replace(original, changed), pub) == null);
+                Check("the other edition is refused", AppUpdates.Read(Sign(key, Details(program, "9.0.0", Edition.Name == "Personal" ? "Enterprise" : "Personal")), pub) == null);
+                foreach (var v in new[] { "9.0", "9.0.0/../../evil", "9.0.0\\n", "", "latest" })
+                    Check("odd version is refused: " + v, AppUpdates.Read(Sign(key, Details(program, v)), pub) == null);
+                foreach (var text in new[] { "", "{}", "not json", "{\"payload\":\"!\",\"signature\":\"!\"}" })
+                    Check("damaged details are refused: " + text, AppUpdates.Read(text, pub) == null);
+
+                Check("newer versions compare as numbers", AppUpdates.IsNewer("0.10.0", "0.9.0") && !AppUpdates.IsNewer("0.9.0", "0.10.0") && !AppUpdates.IsNewer("0.5.0", "0.5.0"));
+
+                var web = new FakeDownloader();
+                Check("nothing released means up to date", AppUpdates.Check(web, pub, "0.5.0").Status == AppUpdateStatus.UpToDate);
+                web.Files[AppUpdates.InfoUrl] = System.Text.Encoding.UTF8.GetBytes(good);
+                Check("a newer version is found", AppUpdates.Check(web, pub, "0.5.0").Status == AppUpdateStatus.Available);
+                Check("the same version is up to date", AppUpdates.Check(web, pub, "9.0.0").Status == AppUpdateStatus.UpToDate);
+                Check("never goes back to an older version", AppUpdates.Check(web, pub, "9.0.1").Status == AppUpdateStatus.UpToDate);
+                web.Offline = true;
+                Check("offline isn't the same as up to date", AppUpdates.Check(web, pub, "0.5.0").Status == AppUpdateStatus.CouldNotCheck);
+                web.Offline = false;
+                web.Files[AppUpdates.InfoUrl] = System.Text.Encoding.UTF8.GetBytes(Sign(otherKey, Details(program)));
+                Check("a fake release is never offered", AppUpdates.Check(web, pub, "0.5.0").Status == AppUpdateStatus.CouldNotCheck);
+
+                Check("addresses are https and for this edition", AppUpdates.InfoUrl.StartsWith("https://") && AppUpdates.InfoUrl.EndsWith("update-" + Edition.Name + ".json")
+                    && AppUpdates.ProgramUrl(update).EndsWith("/download/v9.0.0/PCCheckup-" + Edition.Name + ".exe"));
+                var dir = Path.Combine(Path.GetTempPath(), "pccheckup-test-" + Guid.NewGuid().ToString("N"));
+                try
+                {
+                    Check("missing program isn't used", AppUpdates.Download(update, web, dir) == null);
+                    web.Files[AppUpdates.ProgramUrl(update)] = new byte[] { 1, 2, 3, 4, 6 };
+                    Check("a swapped program isn't used or saved", AppUpdates.Download(update, web, dir) == null && !Directory.Exists(dir));
+                    web.Files[AppUpdates.ProgramUrl(update)] = program;
+                    var path = AppUpdates.Download(update, web, dir);
+                    Check("the signed program is saved", path != null && File.ReadAllBytes(path).SequenceEqual(program));
+                }
+                finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+            }
+
+            var state = new AppState();
+            var started = Now.AddHours(-2);
+            Check("new version check waits after startup", !AppUpdateSchedule.IsCheckDue(state, Now.AddMinutes(-9), Now) && AppUpdateSchedule.IsCheckDue(state, started, Now));
+            state.LastAppUpdateAttemptUtc = Now.AddMinutes(-30);
+            Check("a check that didn't work waits an hour", !AppUpdateSchedule.IsCheckDue(state, started, Now) && AppUpdateSchedule.IsCheckDue(state, started, Now.AddMinutes(31)));
+            state.LastAppUpdateCheckUtc = state.LastAppUpdateAttemptUtc;
+            Check("new version check is daily", !AppUpdateSchedule.IsCheckDue(state, started, Now.AddHours(20)) && AppUpdateSchedule.IsCheckDue(state, started, Now.AddHours(24)));
+            Check("each new version is mentioned", AppUpdateSchedule.ShouldNotify("9.0.0", state, Now));
+            state.LastAppUpdateToastVersion = "9.0.0";
+            state.LastAppUpdateToastUtc = Now.AddDays(-6);
+            Check("then a weekly reminder", !AppUpdateSchedule.ShouldNotify("9.0.0", state, Now) && AppUpdateSchedule.ShouldNotify("9.0.0", state, Now.AddDays(1)) && AppUpdateSchedule.ShouldNotify("9.0.1", state, Now));
+
+            foreach (var toast in new[] { ToastText.ForAppUpdate(new AppUpdate { Version = "9.0.0" }), ToastText.ForAppUpdateResult(true), ToastText.ForAppUpdateResult(false) })
+                CheckCalm("new version notification", toast.Title, toast.Body, toast.Footer);
+        }
+
+        /// <summary>The tray app's side: telling the person, and saying how it went after the restart.</summary>
+        private static void AppUpdateTrayTests()
+        {
+            var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            var temp = Path.Combine(Path.GetTempPath(), "pccheckup-test-" + Guid.NewGuid().ToString("N") + ".json");
+            Func<FakeNotifier, TrayApp> start = n => new TrayApp(StartupAction.Background, new StateStore(temp), n);
+            Action<TrayApp> stop = t => typeof(TrayApp).GetMethod("Shutdown", flags).Invoke(t, null);
+            try
+            {
+                using (var key = new System.Security.Cryptography.RSACryptoServiceProvider(2048) { PersistKeyInCsp = false })
+                {
+                    var notifier = new FakeNotifier();
+                    var tray = start(notifier);
+                    var web = new FakeDownloader();
+                    web.Files[AppUpdates.InfoUrl] = System.Text.Encoding.UTF8.GetBytes(Sign(key, Details(new byte[] { 1 })));
+                    tray.Downloader = web;
+                    tray.UpdatePublicKey = key.ToXmlString(false);
+                    Action look = () =>
+                    {
+                        typeof(TrayApp).GetMethod("LookForAppUpdate", flags).Invoke(tray, null);
+                        var until = DateTime.UtcNow.AddSeconds(5);
+                        var busy = typeof(TrayApp).GetField("_checkingAppUpdate", flags);
+                        while (DateTime.UtcNow < until && (bool)busy.GetValue(tray)) { Application.DoEvents(); System.Threading.Thread.Sleep(20); }
+                        for (int i = 0; i < 10; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(20); }
+                    };
+                    look();
+                    Check("a new version sends one notification", notifier.Shown.Count == 1 && notifier.Shown[0].ButtonTarget == Links.Update);
+                    look();
+                    Check("the next day's check doesn't repeat it", notifier.Shown.Count == 1);
+                    var refused = tray.InstallAppUpdate(new AppUpdate { Version = "9.0.0", Size = 1, Sha256 = new string('0', 64) });
+                    var deadline = DateTime.UtcNow.AddSeconds(5);
+                    while (!refused.IsCompleted && DateTime.UtcNow < deadline) { Application.DoEvents(); System.Threading.Thread.Sleep(20); }
+                    Check("a download that can't be used installs nothing", refused.IsCompleted && !refused.Result && new StateStore(temp).State.UpdatingToVersion == null);
+                    stop(tray);
+                }
+
+                foreach (var target in new[] { AppInfo.Version, "9.0.0" })
+                {
+                    var store = new StateStore(temp);
+                    store.State.UpdatingToVersion = target;
+                    store.Save();
+                    var after = new FakeNotifier();
+                    stop(start(after));
+                    Check("says how the update went: " + target, after.Shown.Count == 1 && after.Shown[0].Title == ToastText.ForAppUpdateResult(target == AppInfo.Version).Title);
+                    var again = new FakeNotifier();
+                    stop(start(again));
+                    Check("and says it only once: " + target, again.Shown.Count == 0);
+                }
+            }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
+        }
+
+        /// <summary>For release.ps1: would an installed copy with the built-in key accept these files?</summary>
+        private static int CheckRelease(string infoPath, string programPath)
+        {
+            var update = AppUpdates.Read(File.ReadAllText(infoPath), UpdateKey.Public);
+            if (update == null) { Console.WriteLine("NOT VALID: the details aren't signed with this app's key, or aren't complete"); return 1; }
+            var web = new FakeDownloader();
+            web.Files[AppUpdates.ProgramUrl(update)] = File.ReadAllBytes(programPath);
+            var dir = Path.Combine(Path.GetTempPath(), "pccheckup-test-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                bool ok = update.Version == AppInfo.Version && AppUpdates.Download(update, web, dir) != null;
+                Console.WriteLine((ok ? "Valid: " : "NOT VALID: ") + update.Edition + " " + update.Version);
+                return ok ? 0 : 1;
+            }
+            finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+        }
+
         private static void ToastTests()
         {
             var plain = new ToastRequest { Tag = "t", Title = "A & B <c>", Body = "\"quoted\"", Footer = "f", Launch = Links.Notes, ButtonText = "See", ButtonTarget = Links.Restart };
@@ -493,6 +682,7 @@ namespace PCCheckup.Tests
             // Links can come from any web page, so only the exact known ones may work.
             Check("known link works", Links.Parse("pc-checkup:notes") == StartupAction.Notes);
             Check("browsers may add a slash", Links.Parse("pc-checkup:restart/") == StartupAction.Restart);
+            Check("update link only opens the page that asks", Links.Parse("pc-checkup:update") == StartupAction.Update);
             Check("unknown link is ignored", Links.Parse("pc-checkup:format-c") == null);
             Check("link with extras is ignored", Links.Parse("pc-checkup:restart?x=1") == null);
             Check("empty link is ignored", Links.Parse(null) == null);
@@ -529,7 +719,15 @@ namespace PCCheckup.Tests
             Check("use covers everyday tasks", usage.Choices.Any(c => c.Text.Contains("Email")));
             Check("use covers a specific program", usage.Choices.Any(c => c.Text.Contains("specific program")));
             Check("use covers heavy use", usage.Choices.Any(c => c.Text.Contains("Heavy use")));
-            Check("nothing is sent until an address is set", !Survey.WillSend);
+            Check("the survey address is empty or https", Survey.Endpoint == "" || Survey.WillSend);
+            Check("no address means nothing is sent", Survey.WillSend == (Survey.Endpoint != ""));
+
+            // The server must accept exactly the choices the app can send, and never "Under 18".
+            var serverChoices = (Dictionary<string, object>)new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(
+                File.ReadAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "survey-server", "src", "choices.json")));
+            Check("server knows the same questions", serverChoices.Count == Survey.Questions.Length);
+            foreach (var q in Survey.Questions)
+                Check("server accepts the same choices: " + q.Key, ((object[])serverChoices[q.Key]).Cast<string>().SequenceEqual(q.Choices.Select(c => c.Code).Where(Survey.MaySendAge)));
 
             Check("first install asks", Survey.ShouldAsk(true, null));
             Check("upgrade doesn't ask", !Survey.ShouldAsk(false, null));
@@ -550,7 +748,7 @@ namespace PCCheckup.Tests
                 string sentJson = null;
                 bool serverWorks = true;
                 Func<string, string, bool> post = (u, json) => { calls++; sentJson = json; return serverWorks; };
-                Func<SurveyRecord> answered = () => new SurveyRecord { Status = SurveyRecord.Answered, Age = "65-74", Experience = "basic", Use = "everyday", WhenUtc = Now };
+                Func<SurveyRecord> answered = () => new SurveyRecord { Status = SurveyRecord.Answered, Age = "65-74", Experience = "basic", Use = "everyday", WhenUtc = Now, AgreedToSend = true };
 
                 Check("no survey file sends nothing", !SurveySender.SendPending(path, url, "1", post) && calls == 0);
                 Check("missing file reads as not asked", SurveyStore.Load(path) == null);
@@ -562,6 +760,15 @@ namespace PCCheckup.Tests
                 Check("no address sends nothing", !SurveySender.SendPending(path, "", "1", post) && calls == 0);
                 Check("http address sends nothing", !SurveySender.SendPending(path, "http://example.com", "1", post) && calls == 0);
                 Check("attempts aren't used up without an address", SurveyStore.Load(path).SendAttempts == 0);
+
+                // A real file from 0.4.2, when the survey said answers stay on this computer.
+                File.WriteAllText(path, "{\"Age\":\"65-74\",\"Experience\":\"basic\",\"SendAttempts\":0,\"Sent\":false,\"Status\":\"answered\",\"Use\":\"everyday\",\"WhenUtc\":\"\\/Date(1796000000000)\\/\"}");
+                Check("older answers that were promised to stay here aren't sent", SurveyStore.Load(path).Status == SurveyRecord.Answered && !SurveySender.SendPending(path, url, "1", post) && calls == 0);
+                var child = answered();
+                child.Age = Survey.Under18;
+                SurveyStore.Save(path, child);
+                Check("answers from anyone under 18 aren't sent", !SurveySender.SendPending(path, url, "1", post) && calls == 0);
+                SurveyStore.Save(path, answered());
 
                 Check("answers are sent", SurveySender.SendPending(path, url, "0.3", post) && calls == 1);
                 var fields = (Dictionary<string, object>)new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(sentJson);
@@ -587,7 +794,7 @@ namespace PCCheckup.Tests
 
                 calls = 0;
                 serverWorks = true;
-                SurveyStore.Save(path, new SurveyRecord { Status = SurveyRecord.Answered, Age = "my name is Jane", Experience = "basic", Use = "everyday" });
+                SurveyStore.Save(path, new SurveyRecord { Status = SurveyRecord.Answered, Age = "my name is Jane", Experience = "basic", Use = "everyday", AgreedToSend = true });
                 Check("edited answers aren't sent", !SurveySender.SendPending(path, url, "0.3", post) && calls == 0);
                 Check("edited answers aren't retried", SurveyStore.Load(path).Sent);
 
@@ -643,6 +850,14 @@ namespace PCCheckup.Tests
             Check("unreachable server counts as not sent", !SurveySender.Post(local, payload));
         }
 
+        /// <summary>Sends one example answer with the app's real code, to check a server. It's stored as version 0.0.</summary>
+        private static int TestSurveySend(string url)
+        {
+            bool ok = SurveySender.Post(url, new SurveyPayload { Age = Survey.PreferNotToSay, Experience = Survey.PreferNotToSay, Use = Survey.PreferNotToSay, AppVersion = "0.0" }.ToJson());
+            Console.WriteLine(ok ? "Received" : "NOT RECEIVED");
+            return ok ? 0 : 1;
+        }
+
         private static SurveyForm OpenSurvey(bool willSend)
         {
             var form = new SurveyForm(willSend);
@@ -677,6 +892,7 @@ namespace PCCheckup.Tests
                 form.Choose(Survey.PreferNotToSay);
                 form.PressNext();
                 Check("finished survey has a result", form.Result != null && form.Result.Status == SurveyRecord.Answered);
+                Check("local mode doesn't agree to send", !form.Result.AgreedToSend);
                 Check("answers go to the right fields", form.Result.Age == "65-74" && form.Result.Experience == "new" && form.Result.Use == Survey.PreferNotToSay);
             }
 
@@ -685,6 +901,17 @@ namespace PCCheckup.Tests
                 form.Choose("18-34"); form.PressNext();
                 form.Choose("advanced"); form.PressNext();
                 Check("sending mode asks clearly", form.NextButtonText == "Send my answers");
+                form.Choose("heavy"); form.PressNext();
+                Check("finishing agrees to send", form.Result != null && form.Result.AgreedToSend);
+            }
+
+            using (var form = OpenSurvey(true))
+            {
+                form.Choose(Survey.Under18); form.PressNext();
+                form.Choose("basic"); form.PressNext();
+                Check("under 18 isn't asked to send", form.NextButtonText == "Finish");
+                form.Choose("everyday"); form.PressNext();
+                Check("under 18 doesn't agree to send", form.Result != null && !form.Result.AgreedToSend);
             }
 
             using (var form = OpenSurvey(false))
@@ -801,6 +1028,107 @@ namespace PCCheckup.Tests
                 File.WriteAllText(path, "{}");
                 var empty = new StateStore(path).State;
                 Check("file without a list doesn't crash", empty.Find("x") == null && empty.GetOrAdd("x") != null);
+            }
+            finally { Directory.Delete(dir, true); }
+        }
+
+        private static void ThemeTests()
+        {
+            Check("match Windows follows dark", Theme.Resolve(ThemeChoice.System, true) == Theme.Dark);
+            Check("match Windows follows light", Theme.Resolve(ThemeChoice.System, false) == Theme.Light);
+            Check("light choice wins over dark Windows", Theme.Resolve(ThemeChoice.Light, true) == Theme.Light);
+            Check("dark choice wins over light Windows", Theme.Resolve(ThemeChoice.Dark, false) == Theme.Dark);
+            Check("saved choices read back", Theme.Parse(Theme.ToSaved(ThemeChoice.Dark)) == ThemeChoice.Dark && Theme.Parse(Theme.ToSaved(ThemeChoice.Light)) == ThemeChoice.Light
+                && Theme.Parse(Theme.ToSaved(ThemeChoice.System)) == ThemeChoice.System);
+            Check("unknown or missing choice matches Windows", Theme.Parse(null) == ThemeChoice.System && Theme.Parse("purple") == ThemeChoice.System && Theme.Parse(" DARK ") == ThemeChoice.Dark);
+            Check("palettes have the same roles", Theme.Light.Roles.Length == Theme.Dark.Roles.Length);
+
+            // Every text color must be easy to read on its background, in both looks (WCAG AA, 4.5 to 1).
+            foreach (var p in new[] { Theme.Light, Theme.Dark })
+            {
+                Func<string, Color, Color, bool> readable = (what, fg, bg) => { var ok = Theme.Contrast(fg, bg) >= 4.5; Check(p.Name + " " + what + " is readable", ok); return ok; };
+                readable("text", p.Ink, p.Background);
+                readable("secondary text", p.Muted, p.Background);
+                readable("links", p.Accent, p.Background);
+                readable("main button", p.AccentText, p.Accent);
+                readable("good news", p.Good, p.Background);
+                readable("headings that need a look", p.Warn, p.Background);
+                readable("text boxes", p.Ink, p.Field);
+                readable("disabled button", p.DisabledText, p.Disabled);
+            }
+            Check("light look keeps the original colors", Theme.Light.Background == Color.White && Theme.Light.Ink == Color.FromArgb(32, 32, 32) && Theme.Light.Accent == Color.FromArgb(0, 84, 166));
+
+            if (SystemInformation.HighContrast) return; // High contrast uses the system's colors instead.
+            var before = Theme.Choice;
+            try
+            {
+                Theme.Choice = ThemeChoice.Dark;
+                using (var form = new MainForm(new FakeHost(), new Issue[0]))
+                {
+                    Func<Control, IEnumerable<Control>> all = null;
+                    all = c => new[] { c }.Concat(c.Controls.Cast<Control>().SelectMany(x => all(x)));
+                    var labels = all(form).OfType<Label>().Where(l => !(l is LinkLabel)).ToList();
+                    var primary = all(form).OfType<Button>().First(b => (string)b.Tag == "primary");
+                    var secondary = all(form).OfType<Button>().First(b => (string)b.Tag == "secondary");
+                    Check("dark window background", form.BackColor == Theme.Dark.Background);
+                    Check("dark window text", labels.Count > 0 && labels.All(l => l.ForeColor == Theme.Dark.Ink || l.ForeColor == Theme.Dark.Good || l.ForeColor == Theme.Dark.Muted));
+                    Check("dark main button", primary.BackColor == Theme.Dark.Accent && primary.ForeColor == Theme.Dark.AccentText);
+                    Check("dark other buttons", secondary.BackColor == Theme.Dark.Field && secondary.ForeColor == Theme.Dark.Ink);
+
+                    Theme.Choice = ThemeChoice.Light; // An open window changes straight away.
+                    Check("switched window background", form.BackColor == Theme.Light.Background);
+                    Check("switched window text", labels.All(l => l.ForeColor == Theme.Light.Ink || l.ForeColor == Theme.Light.Good || l.ForeColor == Theme.Light.Muted));
+                    Check("switched main button", primary.BackColor == Theme.Light.Accent && primary.ForeColor == Theme.Light.AccentText);
+                    Check("switched other buttons are standard again", secondary.FlatStyle == FlatStyle.Standard);
+                }
+                Theme.Choice = ThemeChoice.Light;
+                using (var form = new MainForm(new FakeHost(), new Issue[0]))
+                {
+                    Theme.Choice = ThemeChoice.Dark;
+                    Func<Control, IEnumerable<Control>> all = null;
+                    all = c => new[] { c }.Concat(c.Controls.Cast<Control>().SelectMany(x => all(x)));
+                    var light = all(form).Where(c => !(c is Button) && c.BackColor.GetBrightness() > 0.5f).ToList();
+                    Check("light to dark leaves no light backgrounds", light.Count == 0);
+                    foreach (var c in light) Console.WriteLine("  still light: " + c.GetType().Name + " " + c.BackColor + " parent=" + (c.Parent == null ? "-" : c.Parent.GetType().Name));
+                }
+                Theme.Choice = ThemeChoice.Dark;
+                using (var survey = new SurveyForm(false))
+                    Check("survey follows the look", survey.BackColor == Theme.Dark.Background);
+
+                var temp = Path.Combine(Path.GetTempPath(), "pccheckup-test-" + Guid.NewGuid().ToString("N") + ".json");
+                try
+                {
+                    var store = new StateStore(temp);
+                    var tray = new TrayApp(StartupAction.Background, store, new FakeNotifier());
+                    tray.SetTheme(ThemeChoice.Dark);
+                    Check("choice is saved", new StateStore(temp).State.Theme == "dark" && Theme.Choice == ThemeChoice.Dark);
+                    tray.SetTheme(ThemeChoice.System);
+                    Check("match Windows saves nothing", new StateStore(temp).State.Theme == null);
+                    typeof(TrayApp).GetMethod("Shutdown", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(tray, null);
+                }
+                finally { if (File.Exists(temp)) File.Delete(temp); }
+            }
+            finally { Theme.Choice = before; }
+        }
+
+        /// <summary>An upgrade must wait for the old copy to let go of its file, instead of failing.</summary>
+        private static void InstallerCopyTests()
+        {
+            var dir = Path.Combine(Path.GetTempPath(), "pccheckup-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var from = Path.Combine(dir, "new.exe");
+                var to = Path.Combine(dir, "installed.exe");
+                File.WriteAllText(from, "new");
+                File.WriteAllText(to, "old");
+                var held = new FileStream(to, FileMode.Open, FileAccess.Read, FileShare.Read); // Like a running program.
+                var release = new System.Threading.Thread(() => { System.Threading.Thread.Sleep(1200); held.Dispose(); });
+                release.Start();
+                bool copied;
+                try { Installer.CopyWithRetry(from, to); copied = true; } catch (Exception) { copied = false; }
+                release.Join();
+                Check("upgrade waits for the file to be free", copied && File.ReadAllText(to) == "new");
             }
             finally { Directory.Delete(dir, true); }
         }
@@ -1070,6 +1398,7 @@ namespace PCCheckup.Tests
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Directory.CreateDirectory(dir);
+            Theme.Choice = ThemeChoice.Light; // The usual pictures are the light look, whatever this PC uses.
 
             var now = DateTime.UtcNow;
             Func<string, string, Issue> make = (id, subject) => new Issue { Key = id, Rule = Rules.Find(id), Subject = subject, SubjectText = subject, Count = 1, FirstUtc = now, LastUtc = now };
@@ -1117,8 +1446,20 @@ namespace PCCheckup.Tests
                 var two = new SurveyForm(mode);
                 Snap(two, dir, "survey-2-" + label, null, f => { f.Choose("65-74"); f.PressNext(); });
                 var three = new SurveyForm(mode);
+                if (mode)
+                {
+                    var child = new SurveyForm(true);
+                    Snap(child, dir, "survey-3-under-18", null, f => { f.Choose(Survey.Under18); f.PressNext(); f.Choose("basic"); f.PressNext(); f.Choose("everyday"); });
+                }
                 Snap(three, dir, "survey-3-" + label, null, f => { f.Choose("65-74"); f.PressNext(); f.Choose("basic"); f.PressNext(); f.Choose("everyday"); });
             }
+
+            var newer = new AppUpdateResult { Status = AppUpdateStatus.Available, Update = new AppUpdate { Version = "9.8.7", Notes = "Clearer wording for drive problems, and a faster hourly check." } };
+            Snap(new MainForm(host, new Issue[0]), dir, "update-available", f => f.ShowAppUpdateResult(newer));
+            Snap(new MainForm(host, new Issue[0]), dir, "update-newest", f => f.ShowAppUpdateResult(new AppUpdateResult()));
+            Snap(new MainForm(host, new Issue[0]), dir, "update-could-not-check", f => f.ShowAppUpdateResult(new AppUpdateResult { Status = AppUpdateStatus.CouldNotCheck }));
+            Snap(new MainForm(host, new Issue[0]), dir, "update-working", f => f.ShowAppUpdating());
+            Snap(new MainForm(host, new Issue[0]), dir, "update-problem", f => f.ShowAppUpdateProblem());
 
             var offer = new Issue { Key = "offer", Rule = UptimeAdvisor.RestartRule, Count = 1, FirstUtc = now, LastUtc = now };
             Snap(new MainForm(host, new[] { offer }), dir, "restart-offer", f => f.ShowCurrentFix());
@@ -1126,6 +1467,26 @@ namespace PCCheckup.Tests
             using (var logo = Icons.RenderNote(256)) logo.Save(Path.Combine(dir, "toast-note-icon.png"), System.Drawing.Imaging.ImageFormat.Png);
             using (var logo = Icons.RenderApp(256)) logo.Save(Path.Combine(dir, "toast-app-icon.png"), System.Drawing.Imaging.ImageFormat.Png);
             Snap(new MoreOptionsForm(host, issue), dir, "more-options", null);
+
+            // The same key screens in the dark look.
+            var look = Theme.Choice;
+            Theme.Choice = ThemeChoice.Dark;
+            try
+            {
+                Snap(new MainForm(host, new Issue[0]), dir, "dark-all-good", null);
+                Snap(new MainForm(host, new Issue[0]), dir, "dark-update-available", f => f.ShowAppUpdateResult(newer));
+                Snap(new MainForm(host, new[] { returning, make("blue-screen", "") }), dir, "dark-returning-two-problems", null);
+                Snap(new MainForm(host, new[] { issue }), dir, "dark-confirm", f => f.ShowConfirm(issue, fix));
+                Snap(new MainForm(host, new[] { issue }), dir, "dark-result-Done", f => f.ShowResult(issue, fix, FixOutcome.Done));
+                Snap(new MainForm(notesHost, new Issue[0], true), dir, "dark-notes", null);
+                Snap(new MoreOptionsForm(host, issue), dir, "dark-more-options", null);
+                Snap(new SurveyForm(false), dir, "dark-survey-1", null);
+                // Opened in light, then switched while open.
+                Theme.Choice = ThemeChoice.Light;
+                var live = new MainForm(host, new[] { issue });
+                Snap(live, dir, "dark-switched-while-open", f => { Theme.Choice = ThemeChoice.Dark; });
+            }
+            finally { Theme.Choice = look; }
         }
 
         private static void Snap(Form form, string dir, string name, Action<MainForm> prepare, Action<SurveyForm> prepareSurvey = null)

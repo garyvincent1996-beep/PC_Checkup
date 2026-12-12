@@ -29,11 +29,12 @@ namespace PCCheckup.Core
     {
         /// <summary>
         /// Where answers are sent. While this is empty, nothing is sent and the survey says
-        /// answers stay on the computer. Must be an https:// address before a public release.
+        /// answers stay on the computer. survey-server/README.md explains how to set up the address.
         /// </summary>
-        public static readonly string Endpoint = "";
+        public static readonly string Endpoint = "https://pccheckup-survey.vinceworks.workers.dev/survey";
 
         public const string PreferNotToSay = "prefer-not";
+        public const string Under18 = "under-18";
         public const int MaxSendAttempts = 20;
 
         private static SurveyChoice C(string code, string text) { return new SurveyChoice { Code = code, Text = text }; }
@@ -46,7 +47,7 @@ namespace PCCheckup.Core
                 Text = "What is your age?",
                 Choices = new[]
                 {
-                    C("under-18", "Under 18"),
+                    C(Under18, "Under 18"),
                     C("18-34", "18 to 34"),
                     C("35-54", "35 to 54"),
                     C("55-64", "55 to 64"),
@@ -97,6 +98,9 @@ namespace PCCheckup.Core
             return firstInstall && existing == null;
         }
 
+        /// <summary>Children's answers never leave the computer. The server refuses them too.</summary>
+        public static bool MaySendAge(string age) { return age != Under18; }
+
         public static bool IsValid(string questionKey, string code)
         {
             foreach (var q in Questions)
@@ -119,6 +123,8 @@ namespace PCCheckup.Core
         [DataMember] public string Experience;
         [DataMember] public string Use;
         [DataMember] public DateTime WhenUtc;
+        /// <summary>The survey said these answers would be sent. False for answers given when it said they'd stay here.</summary>
+        [DataMember] public bool AgreedToSend;
         [DataMember] public bool Sent;
         [DataMember] public int SendAttempts;
     }
@@ -189,6 +195,7 @@ namespace PCCheckup.Core
             if (!Survey.IsAllowedEndpoint(endpoint)) return false;
             var record = SurveyStore.Load(path);
             if (record == null || record.Status != SurveyRecord.Answered || record.Sent) return false;
+            if (!record.AgreedToSend || !Survey.MaySendAge(record.Age)) return false;
             if (record.SendAttempts >= Survey.MaxSendAttempts) return false;
 
             // Check again before sending, so a damaged or edited file can't send anything unexpected.

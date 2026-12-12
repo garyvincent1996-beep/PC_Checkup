@@ -1,0 +1,14 @@
+{
+  "name": "pccheckup-survey",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "results": "wrangler d1 execute pccheckup-survey --remote --command \"SELECT 'total' AS question, 'all answers' AS answer, COUNT(*) AS people FROM answers UNION ALL SELECT 'age', age, COUNT(*) FROM answers GROUP BY age UNION ALL SELECT 'experience', experience, COUNT(*) FROM answers GROUP BY experience UNION ALL SELECT 'use', usage, COUNT(*) FROM answers GROUP BY usage\""
+  },
+  "devDependencies": {
+    "wrangler": "4.173.1"
+  }
+}

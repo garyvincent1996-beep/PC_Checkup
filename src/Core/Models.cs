@@ -118,6 +118,30 @@ namespace PCCheckup.Core
         [DataMember] public DateTime? LastUpdateToastUtc;
         [DataMember] public string LastUpdateIds;
         [DataMember] public DateTime? LastUptimeToastUtc;
+        /// <summary>"light" or "dark". Empty means match Windows.</summary>
+        [DataMember] public string Theme;
+        /// <summary>When the last notification about errors was shown, for the organization's pacing setting.</summary>
+        [DataMember] public DateTime? LastErrorNoteUtc;
+        [DataMember] public int? UpdatesAvailable;
+        [DataMember] public int? DriverUpdatesAvailable;
+
+        // ----- New versions of PC Checkup itself -----
+        [DataMember] public DateTime? LastAppUpdateCheckUtc;
+        [DataMember] public DateTime? LastAppUpdateAttemptUtc;
+        [DataMember] public DateTime? LastAppUpdateToastUtc;
+        [DataMember] public string LastAppUpdateToastVersion;
+        /// <summary>Set just before an update replaces the app, so the next start can say how it went.</summary>
+        [DataMember] public string UpdatingToVersion;
+
+        // ----- Organization (enterprise) use only -----
+        /// <summary>The last valid policy.json, so the IT team's settings still apply while offline.</summary>
+        [DataMember] public string PolicyJson;
+        [DataMember] public DateTime? LastMessageCheckUtc;
+        [DataMember] public List<string> SeenMessageIds = new List<string>();
+        /// <summary>IT messages shown since the last report, so the dashboard can show they arrived.</summary>
+        [DataMember] public List<string> MessagesShownSinceReport = new List<string>();
+        [DataMember] public DateTime? LastReportUtc;
+        [DataMember] public string LastReportFingerprint;
 
         /// <summary>Files saved by older versions lack the newer lists, which load as null.</summary>
         public void FillMissingLists()
@@ -125,6 +149,8 @@ namespace PCCheckup.Core
             if (Issues == null) Issues = new List<IssueState>();
             if (Notified == null) Notified = new List<NotifiedType>();
             if (RecentNotes == null) RecentNotes = new List<NoteRecord>();
+            if (SeenMessageIds == null) SeenMessageIds = new List<string>();
+            if (MessagesShownSinceReport == null) MessagesShownSinceReport = new List<string>();
         }
 
         public IssueState Find(string key)

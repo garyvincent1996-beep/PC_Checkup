@@ -8,7 +8,10 @@ using PCCheckup.Core;
 
 namespace PCCheckup.App
 {
-    /// <summary>Per-user install that needs no administrator rights, so it works on any account.</summary>
+    /// <summary>
+    /// Per-user install that needs no administrator rights, so it works on any account. Both
+    /// editions install to the same place, so installing one replaces the other and keeps its data.
+    /// </summary>
     public static class Installer
     {
         public const string InstanceMutexName = "Local\\PCCheckup.Instance";
@@ -69,6 +72,7 @@ namespace PCCheckup.App
         {
             try
             {
+                if (!Edition.HasSurvey) return;
                 var path = SurveyStore.DefaultPath;
                 if (!Survey.ShouldAsk(firstInstall, SurveyStore.Load(path))) return;
                 using (var form = new SurveyForm(Survey.WillSend))
@@ -84,15 +88,25 @@ namespace PCCheckup.App
         {
             StopRunningCopy();
             Directory.CreateDirectory(InstallDir);
-            if (!IsRunningFromInstallDir) File.Copy(Application.ExecutablePath, InstalledExe, true);
+            try
+            {
+                if (!IsRunningFromInstallDir) CopyWithRetry(Application.ExecutablePath, InstalledExe);
+            }
+            catch (Exception)
+            {
+                // Don't leave the person without the app: bring the copy that was running back.
+                if (File.Exists(InstalledExe))
+                    using (Process.Start(new ProcessStartInfo(InstalledExe, "/background") { UseShellExecute = false, WorkingDirectory = InstallDir })) { }
+                throw;
+            }
 
             using (var run = Registry.CurrentUser.CreateSubKey(RunKey))
                 run.SetValue(RunValue, "\"" + InstalledExe + "\" /background");
 
             using (var u = Registry.CurrentUser.CreateSubKey(UninstallKey))
             {
-                u.SetValue("DisplayName", AppName);
-                u.SetValue("DisplayVersion", Application.ProductVersion);
+                u.SetValue("DisplayName", AppInfo.NameWithEdition);
+                u.SetValue("DisplayVersion", AppInfo.Version);
                 u.SetValue("Publisher", AppName);
                 u.SetValue("InstallLocation", InstallDir);
                 u.SetValue("DisplayIcon", InstalledExe);
@@ -148,9 +162,54 @@ namespace PCCheckup.App
             while (DateTime.UtcNow < deadline)
             {
                 Mutex m;
-                if (!Mutex.TryOpenExisting(InstanceMutexName, out m)) return;
+                if (!Mutex.TryOpenExisting(InstanceMutexName, out m)) break;
                 m.Dispose();
                 Thread.Sleep(200);
+            }
+            // The copy lets go of its lock a moment before its process ends, and Windows keeps
+            // the file in use until then. So wait for the process itself too.
+            WaitForInstalledCopyToExit(deadline);
+        }
+
+        private static void WaitForInstalledCopyToExit(DateTime deadline)
+        {
+            int self = Process.GetCurrentProcess().Id;
+            foreach (var p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(InstalledExe)))
+            {
+                using (p)
+                {
+                    try
+                    {
+                        if (p.Id == self) continue;
+                        if (!string.Equals(Path.GetFullPath(p.MainModule.FileName), Path.GetFullPath(InstalledExe), StringComparison.OrdinalIgnoreCase)) continue;
+                        var left = deadline - DateTime.UtcNow;
+                        p.WaitForExit((int)Math.Max(1000, left.TotalMilliseconds));
+                    }
+                    catch (Exception) { /* It already exited, or it isn't ours to read. */ }
+                }
+            }
+        }
+
+        /// <summary>Copies over the installed file, allowing a few seconds for Windows to release it.</summary>
+        internal static void CopyWithRetry(string from, string to)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    File.Copy(from, to, true);
+                    return;
+                }
+                catch (IOException ex)
+                {
+                    if (attempt >= 15) { Log.Write("Could not replace the installed copy: " + ex.GetType().Name); throw; }
+                    Thread.Sleep(400);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    if (attempt >= 15) throw;
+                    Thread.Sleep(400);
+                }
             }
         }
 
