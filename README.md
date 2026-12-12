@@ -112,23 +112,6 @@ Test tools (`build\PCCheckup.Tests-Personal.exe`):
   Data stays in `%LOCALAPPDATA%\PCCheckup`. The activity log contains no event text. Recent
   notes can include program and service names. Reports are saved only when the person asks.
 
-## Releasing a new version
-
-1. Raise the version in `src/Core/AppInfo.cs` and `app.manifest`.
-2. Commit and push to `main`.
-3. Run this. It builds, tests, and signs the program, and puts it on GitHub as a release:
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File release.ps1 -Notes "What's new, in plain words." -Publish
-   ```
-   Leave out `-Publish` to prepare everything in `release\` without publishing.
-
-Installed copies find it within a day. People see the `-Notes` text under "What's new".
-
-**The signing key** is `%USERPROFILE%\.pccheckup-signing\update-key.xml`. Keep a private backup, and never add it to
-this repo. If it's lost, installed copies can't be updated, and everyone has to run a new `.exe` by hand. If someone
-else gets it, they could sign a fake update.
-
-Versions before 0.5.0 can't update themselves, so they need 0.5.0 installed by hand once.
 
 ## Adding a rule
 
@@ -136,14 +119,4 @@ Add an entry to `Rules.All` in `src/Core/Rules.cs`, then run the build. The test
 for missing text and technical jargon. Check new rules against real PCs, because event logs often
 contain surprises: Microsoft Store app updates, for example, are logged as Windows Update failures.
 
-## Before a public release
 
-- [ ] Buy a code-signing certificate and sign the program. Without it, Windows shows SmartScreen
-      warnings and "Unknown publisher" on every permission prompt.
-- [ ] Set the publisher name in `Installer.cs`, and the version in `AppInfo.cs` and `app.manifest`.
-- [ ] Test on Windows 10, on a standard (non-admin) account, and at high display scaling.
-- [ ] Have someone confirm the event IDs and wording against a real failure for each rule.
-- [ ] Add translations. All wording is English, in `Rules.cs` and `Fixes.cs`.
-- [ ] Add a privacy statement and a support contact.
-- [ ] Get privacy advice on the survey. Age data may bring legal duties, such as GDPR in Europe. "Under 18"
-      answers are never sent. Link the privacy statement from the survey.
