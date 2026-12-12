@@ -6,7 +6,7 @@ namespace PCCheckup.Core
     /// </summary>
     public static class AppInfo
     {
-        public const string Version = "0.5.0";
+        public const string Version = "0.5.1";
         public const string FileVersion = Version + ".0";
         public const string Name = "PC Checkup";
         public const string NameWithEdition = Name + " " + Edition.Name;
