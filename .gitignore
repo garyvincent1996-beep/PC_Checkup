@@ -8,7 +8,8 @@ update-key.xml
 node_modules/
 .wrangler/
 
-# The enterprise edition is private for now, so it exists only on the developer's PC. Back it up separately.
+# The enterprise edition is private for now. Its files have their own private repo, with its history in .git-enterprise.
+/.git-enterprise/
 /enterprise/
 /src/Enterprise/
 /tests/Tests.Enterprise.cs

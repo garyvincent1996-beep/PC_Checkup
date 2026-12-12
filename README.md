@@ -1,6 +1,6 @@
 # PC Checkup
 
-**Version 0.5.0 Personal**
+**Version 0.5.1 Personal**
 
 A quiet Windows tray app for people who have never heard of the Event Viewer. It checks the
 Windows event logs one minute after sign-in and then every hour. It says nothing unless it
