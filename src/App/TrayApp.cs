@@ -146,6 +146,7 @@ namespace PCCheckup.App
         private bool _checkingAppUpdate;
         private bool _scanOk = true;
         private bool _securityReadable = true;
+        private TimeSpan _nextUpTimeCheck;
 
         private NotePolicy _policy = NotePolicy.Default;
         private EventHandler _themeChanged;
@@ -243,6 +244,7 @@ namespace PCCheckup.App
             if (!_searchingUpdates && UpdatePolicy.IsCheckDue(_store.State, _startedUtc, DateTime.UtcNow)) StartUpdateSearch();
             if (_policy.AppUpdates && !_checkingAppUpdate && AppUpdateSchedule.IsCheckDue(_store.State, _startedUtc, DateTime.UtcNow)) LookForAppUpdate();
             SyncOrganizationIfDue();
+            if (_watcher != null) CheckUpTime(); //Real runs only, since the tests supply their own uptime.
         }
 
         internal NotePolicy Policy { get { return _policy; } }
@@ -316,7 +318,6 @@ namespace PCCheckup.App
                 NotifyIssues(result.TimeUtc);
                 NotifyErrors(result);
             }
-            if (result.Usage != null) NotifyUptime(result.Usage, result.TimeUtc);
 
             _store.Save();
             Log.Write("Check finished. OK=" + result.Succeeded + " Problems=" + _issues.Count);
@@ -349,6 +350,29 @@ namespace PCCheckup.App
             }
             // Send the rest about a minute later instead of leaving them for the hourly check.
             if (more && allShown) _live.ErrorLogged(DateTime.UtcNow);
+        }
+
+        /// <summary>Runs apart from the hourly check, so the suggestion arrives within a minute of the limit.</summary>
+        private void CheckUpTime()
+        {
+            var uptime = SystemUsage.GetUpTime();
+            if (uptime < _nextUpTimeCheck) return;
+            _nextUpTimeCheck = uptime + TimeSpan.FromSeconds(30);
+
+            var now = DateTime.UtcNow;
+            var state = _store.State;
+            var before = state.LastUptimeToastUtc;
+            var usage = new UsageSnapshot {Uptime = uptime};
+            bool due = _policy.RestartReminders && UptimeAdvisor.IsDue(usage, state, now, _policy.RestartAfter, _policy.RestartRemindEvery);
+            if (due) usage = SystemUsage.Capture(); // The slower details are only needed for the suggestion.
+
+            NotifyUptime(usage, now);
+            bool changed = state.LastUptimeToastUtc != before;
+            if (changed) _store.Save();
+            if (!due) return;
+
+            Log.Write("Run time suggestion at " + uptime.TotalHours.ToString("0.00") + " hours. Sent=" + changed);
+            if (!changed) _nextUpTimeCheck = uptime + TimeSpan.FromMinutes(5); //Notifications may be off.
         }
 
         private void NotifyUptime(UsageSnapshot usage, DateTime nowUtc)

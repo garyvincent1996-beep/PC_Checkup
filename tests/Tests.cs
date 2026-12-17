@@ -1351,15 +1351,16 @@ namespace PCCheckup.Tests
 
             // Run time.
             before = notifier.Shown.Count;
-            Func<double, ScanResult> usage = days => new ScanResult { Succeeded = true, TimeUtc = DateTime.UtcNow, Usage = new UsageSnapshot { Uptime = TimeSpan.FromDays(days), MemoryLoadPercent = 40 } };
-            apply.Invoke(tray, new object[] { usage(1) });
+            var notifyUptime = typeof(TrayApp).GetMethod("NotifyUptime", flags);
+            Action<double> runTime = days => notifyUptime.Invoke(tray, new object[] { new UsageSnapshot { Uptime = TimeSpan.FromDays(days), MemoryLoadPercent = 40 }, DateTime.UtcNow });
+            runTime(1);
             Check("under 2 days, no suggestion", notifier.Shown.Count == before);
-            apply.Invoke(tray, new object[] { usage(3) });
+            runTime(3);
             Check("over 2 days sends a suggestion", notifier.Shown.Count == before + 1 && notifier.Shown.Last().Tag == "uptime");
             Check("suggestion offers a restart safely", notifier.Shown.Last().ButtonTarget == Links.Restart);
-            apply.Invoke(tray, new object[] { usage(3) });
+            runTime(3);
             Check("suggestion isn't repeated hourly", notifier.Shown.Count == before + 1);
-            apply.Invoke(tray, new object[] { usage(0.1) });
+            runTime(0.1);
             Check("restarting clears the suggestion", notifier.Removed.Contains("uptime") && store.State.LastUptimeToastUtc == null);
             pump(1);
 

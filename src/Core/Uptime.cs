@@ -125,11 +125,14 @@ namespace PCCheckup.Core
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
 
+        ///<summary> Costs almost nothing to read. Includes sleep and ignores clock changes.</summary>
+        public static TimeSpan GetUpTime() { return TimeSpan.FromMilliseconds(GetTickCount64()); }
+
         public static UsageSnapshot Capture()
         {
             var usage = new UsageSnapshot
             {
-                Uptime = TimeSpan.FromMilliseconds(GetTickCount64()),
+                Uptime = GetUpTime(),
                 RestartPending = UpdateChecker.RebootPending(),
                 FastStartupOn = IsFastStartupOn()
             };
