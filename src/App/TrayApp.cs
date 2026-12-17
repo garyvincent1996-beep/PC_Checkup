@@ -147,6 +147,7 @@ namespace PCCheckup.App
         private bool _scanOk = true;
         private bool _securityReadable = true;
         private TimeSpan _nextUpTimeCheck;
+        private DateTime _lastDelayCheckUtc = DateTime.UtcNow;
 
         private NotePolicy _policy = NotePolicy.Default;
         private EventHandler _themeChanged;
@@ -244,9 +245,19 @@ namespace PCCheckup.App
             if (!_searchingUpdates && UpdatePolicy.IsCheckDue(_store.State, _startedUtc, DateTime.UtcNow)) StartUpdateSearch();
             if (_policy.AppUpdates && !_checkingAppUpdate && AppUpdateSchedule.IsCheckDue(_store.State, _startedUtc, DateTime.UtcNow)) LookForAppUpdate();
             SyncOrganizationIfDue();
+            CheckDelays();
             if (_watcher != null) CheckUpTime(); //Real runs only, since the tests supply their own uptime.
         }
 
+        /// <summary>Checks again the moment a delay ends, so it only reminds if the problem is still there.</summary>
+        private void CheckDelays()
+        {
+            if (_scanning) return; // Looked at again on the next tick.
+            var now = DateTime.UtcNow;
+            bool ended = _store.State.Issues.Any(s => s.SnoozedUntilUtc > _lastDelayCheckUtc && s.SnoozedUntilUtc <= now);
+            _lastDelayCheckUtc = now;
+            if (ended) StartScan();
+        }
         internal NotePolicy Policy { get { return _policy; } }
 
         /// <summary>
@@ -328,11 +339,14 @@ namespace PCCheckup.App
 
         private void NotifyIssues(DateTime nowUtc)
         {
-            foreach (var issue in _issues.Where(i => !i.IsSnoozed))
+            foreach (var issue in _issues)
             {
                 var saved = _store.State.GetOrAdd(issue.Key);
+                var until = saved.SnoozedUntilUtc;
+                if (until > nowUtc) continue;
+                bool delayEnded = until != null && (saved.NotifiedUtc == null || saved.NotifiedUtc < until);
                 var remindAfter = issue.Rule.Severity == Severity.Important ? _policy.RemindImportant : _policy.RemindNotice;
-                if (saved.NotifiedUtc != null && !NoteEngine.HappenedAgain(issue, saved) && nowUtc - saved.NotifiedUtc.Value < remindAfter) continue;
+                if (!delayEnded && saved.NotifiedUtc != null && !NoteEngine.HappenedAgain(issue, saved) && nowUtc - saved.NotifiedUtc.Value < remindAfter) continue;
                 // If this can't be shown, it's tried again at the next check. The tray icon still shows the problem.
                 if (Show(ToastText.ForIssue(issue)))
                     saved.NotifiedUtc = issue.LastUtc > nowUtc ? NoteEngine.SavedTime(issue.LastUtc) : nowUtc;
@@ -561,7 +575,13 @@ namespace PCCheckup.App
 
         // ----- Windows -----
 
-        private List<Issue> VisibleIssues() { return _issues.ToList(); }
+        private List<Issue> VisibleIssues()
+        {
+            // A delay can be newer than the last check, so read it from the saved state.
+            var now = DateTime.UtcNow;
+            foreach (var issue in _issues) issue.IsSnoozed = _store.State.GetOrAdd(issue.Key).SnoozedUntilUtc > now;
+            return _issues.ToList();
+        }
 
         private bool BringExistingWindowForward()
         {

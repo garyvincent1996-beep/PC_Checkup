@@ -1294,6 +1294,29 @@ namespace PCCheckup.Tests
             Check("reminder returns after the snooze ends", notifier.Shown.Count == beforeSnooze + 1);
             Check("still no window after the snooze ends", open() == null);
 
+            // Delays: they end on time, and closing the window doesn't replace them.
+            beforeSnooze = notifier.Shown.Count;
+            events[0].TimeUtc = DateTime.UtcNow.AddHours(-3); // No new event, so only the delay can bring it back.
+            saved.NotifiedUtc = DateTime.UtcNow.AddHours(-2);
+            saved.SnoozedUntilUtc = DateTime.UtcNow.AddMinutes(-1);
+            apply.Invoke(tray, new object[] { scan() });
+            Check("a short delay ends on time", notifier.Shown.Count == beforeSnooze + 1);
+            apply.Invoke(tray, new object[] { scan() });
+            Check("an ended delay notifies only once", notifier.Shown.Count == beforeSnooze + 1);
+
+            saved.SnoozedUntilUtc = DateTime.UtcNow.AddHours(1);
+            typeof(TrayApp).GetMethod("OpenWindow", flags).Invoke(tray, null);
+            open().Close();
+            Check("closing lets the tray release the window", typeof(TrayApp).GetField("_window", flags).GetValue(tray) == null);
+            Check("closing keeps a delay already chosen", saved.SnoozedUntilUtc < DateTime.UtcNow.AddHours(2));
+
+            var first = new Issue { Key = "seen-test", Rule = Rules.Find("blue-screen") };
+            var second = new Issue { Key = "unseen-test", Rule = Rules.Find("low-memory") };
+            var two = new MainForm(tray, new[] { first, second });
+            two.Show();
+            two.Close();
+            Check("closing snoozes only the problem that was seen", first.IsSnoozed && !second.IsSnoozed);
+
             var issue = scan().Issues.First();
             tray.MarkHandled(issue, true);
             Check("handling a problem clears its notification", notifier.Removed.Contains(ToastXml.TagFor("issue", issue.Key)));

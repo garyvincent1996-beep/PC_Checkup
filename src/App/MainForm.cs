@@ -482,12 +482,14 @@ namespace PCCheckup.App
         {
             // Closing the window counts as "remind me tomorrow", so it doesn't reopen every hour.
             // If the person only looked at the notes, they haven't seen these problems yet.
-            if (_issueShown)
-                for (int i = _index; i < _queue.Count; i++)
-                    if (!_handled.Contains(_queue[i])) _host.Snooze(_queue[i]);
+            if (_issueShown && _index < _queue.Count)
+            {
+                // Only the problem on screen, and never in place of a delay the person already chose.
+                var current = _queue[_index];
+                if (!current.IsSnoozed && !_handled.Contains(current)) _host.Snooze(current);
+            }
             base.OnFormClosed(e);
         }
-
         // ----- Layout helpers -----
 
         private void ClearPage()
